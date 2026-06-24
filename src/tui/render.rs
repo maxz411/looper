@@ -12,8 +12,9 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Widget,
 use crate::run::{NodePhase, NodeStatus, VariableEvaluation, VariableStatus};
 use crate::tree::{BlockType, Blocker, Node, Variable};
 
-use super::app::{App, EditMode, Field, LineKind, Mode, PendingCommand, PickerItem, PickerKind};
+use super::app::{App, EditMode, Field, LineKind, Mode, PickerItem, PickerKind};
 use super::graph;
+use super::shortcuts;
 
 pub fn draw(frame: &mut Frame, app: &App) {
     if app.select_mode {
@@ -78,10 +79,8 @@ fn draw_select(frame: &mut Frame, app: &App) {
         .scroll((app.select_scroll, 0));
     frame.render_widget(body, chunks[0]);
 
-    let hint = Paragraph::new(
-        "SELECT  ·  drag to select, ⌘/Ctrl+C to copy  ·  ↑/↓ PgUp/PgDn scroll  ·  Esc exit",
-    )
-    .style(Style::default().bg(Color::Indexed(236)).fg(Color::White));
+    let hint = Paragraph::new(shortcuts::footer_text(app, chunks[1].width as usize))
+        .style(Style::default().bg(Color::Indexed(236)).fg(Color::White));
     frame.render_widget(hint, chunks[1]);
 }
 
@@ -995,56 +994,7 @@ fn kind_style(kind: LineKind) -> Style {
 // --- footer + status -------------------------------------------------------
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let hint = match app.mode {
-        Mode::Runner => {
-            let follow = if app.follow {
-                "f:follow on"
-            } else {
-                "f:follow off"
-            };
-            format!(
-                "s:steer  R:retry  x:interrupt  {follow}  wheel:scroll graph  PgUp/PgDn:output  e:edit  c:select  q:quit"
-            )
-        }
-        Mode::Editor => match app.editor.mode {
-            EditMode::Insert => format!(
-                "INSERT {}  ·  %:vars  Tab:field  Esc:done  arrows/Home/End:move  Cmd+Del:del-line  Opt+←/→:word  Ctrl+U/K:cut",
-                match app.editor.field {
-                    Field::Prompt => app
-                        .selected_node()
-                        .map(prompt_field_label)
-                        .unwrap_or("prompt"),
-                    Field::Title => "title",
-                    Field::VariableName => "variable name",
-                    Field::VariablePrompt => "variable prompt",
-                }
-            ),
-            EditMode::Normal => {
-                if let Some(picker) = &app.editor.picker {
-                    match picker.kind {
-                        PickerKind::Blocker => {
-                            "type to filter  ·  ↑/↓  ·  Enter:add  ·  Esc:cancel".to_string()
-                        }
-                        PickerKind::Variable { .. } => {
-                            "type to filter  ·  ↑/↓  ·  Enter:complete  ·  Esc:cancel".to_string()
-                        }
-                    }
-                } else if app.editor.pending == Some(PendingCommand::Add) {
-                    "ADD  aa/ac:child  as:sibling  ap:parent  ag:goto  ai:if  aw:switch  Esc:cancel"
-                        .to_string()
-                } else if app.editor.pending == Some(PendingCommand::Delete) {
-                    "DELETE  dd:node  da:all  dc:children  Esc:cancel".to_string()
-                } else if app.editor.pending == Some(PendingCommand::Run) {
-                    "RUN  rr:plan+run  rn:run-now  rh:run-here  Esc:cancel".to_string()
-                } else if app.editor.pending == Some(PendingCommand::Variable) {
-                    "VAR  va:add  vd:delete  vt:type  vn:name  vp:prompt  vj/vk:select  Esc:cancel"
-                        .to_string()
-                } else {
-                    "a:add v:variables u:undo d:delete arrows/click:move b:block e:engage g:agent i:edit c:select s:save r:run q:quit".to_string()
-                }
-            }
-        },
-    };
+    let hint = shortcuts::footer_text(app, area.width as usize);
     let footer = Paragraph::new(hint).style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, area);
 }
