@@ -6,6 +6,7 @@ mod editor;
 mod graph;
 mod render;
 mod review;
+mod shortcuts;
 
 use std::path::PathBuf;
 use std::time::Duration;

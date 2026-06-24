@@ -9,6 +9,7 @@ use super::app::{
     App, Dir, EditMode, EditorState, Field, PendingCommand, Picker, PickerItem, PickerKind,
 };
 use super::review;
+use super::shortcuts;
 
 pub fn on_key(app: &mut App, key: KeyEvent) {
     if app.editor.picker.is_some() {
@@ -71,9 +72,7 @@ fn run_pending_command(app: &mut App, key: KeyEvent) -> bool {
 
 fn start_add_chord(app: &mut App) {
     app.editor.pending = Some(PendingCommand::Add);
-    app.set_status(
-        "add: aa/ac child · as sibling · ap parent · ag goto · ai if · aw switch · Esc cancel",
-    );
+    app.set_status(shortcuts::chord_status_message(PendingCommand::Add));
 }
 
 fn run_add_chord(app: &mut App, key: KeyEvent) {
@@ -85,16 +84,16 @@ fn run_add_chord(app: &mut App, key: KeyEvent) {
         KeyCode::Char('i') => add_if(app),
         KeyCode::Char('w') => add_switch(app),
         KeyCode::Esc => app.set_status("add canceled"),
-        code => app.set_status(format!(
-            "invalid add chord a{}; use aa/ac child, as sibling, ap parent, ag goto, ai if, aw switch",
-            key_label(&code)
+        code => app.set_status(shortcuts::invalid_chord_message(
+            PendingCommand::Add,
+            &key_label(&code),
         )),
     }
 }
 
 fn start_delete_chord(app: &mut App) {
     app.editor.pending = Some(PendingCommand::Delete);
-    app.set_status("delete: dd node · da all · dc children · Esc cancel");
+    app.set_status(shortcuts::chord_status_message(PendingCommand::Delete));
 }
 
 fn run_delete_chord(app: &mut App, key: KeyEvent) {
@@ -103,16 +102,16 @@ fn run_delete_chord(app: &mut App, key: KeyEvent) {
         KeyCode::Char('a') => delete_all(app),
         KeyCode::Char('c') => delete_children(app),
         KeyCode::Esc => app.set_status("delete canceled"),
-        code => app.set_status(format!(
-            "invalid delete chord d{}; use dd node, da all, dc children",
-            key_label(&code)
+        code => app.set_status(shortcuts::invalid_chord_message(
+            PendingCommand::Delete,
+            &key_label(&code),
         )),
     }
 }
 
 fn start_run_chord(app: &mut App) {
     app.editor.pending = Some(PendingCommand::Run);
-    app.set_status("run: Rr plan+run · Rn run now · Rh run here · Esc cancel");
+    app.set_status(shortcuts::chord_status_message(PendingCommand::Run));
 }
 
 fn run_run_chord(app: &mut App, key: KeyEvent) {
@@ -121,18 +120,16 @@ fn run_run_chord(app: &mut App, key: KeyEvent) {
         KeyCode::Char('n') => app.start_run_now(),
         KeyCode::Char('h') => app.start_run_here(),
         KeyCode::Esc => app.set_status("run canceled"),
-        code => app.set_status(format!(
-            "invalid run chord R{}; use Rr plan+run, Rn run now, Rh run here",
-            key_label(&code)
+        code => app.set_status(shortcuts::invalid_chord_message(
+            PendingCommand::Run,
+            &key_label(&code),
         )),
     }
 }
 
 fn start_variable_chord(app: &mut App) {
     app.editor.pending = Some(PendingCommand::Variable);
-    app.set_status(
-        "variable: va add · vd delete · vt type · vn name · vp prompt · vj/vk select · Esc cancel",
-    );
+    app.set_status(shortcuts::chord_status_message(PendingCommand::Variable));
 }
 
 fn run_variable_chord(app: &mut App, key: KeyEvent) {
@@ -145,9 +142,9 @@ fn run_variable_chord(app: &mut App, key: KeyEvent) {
         KeyCode::Char('j') | KeyCode::Down => move_variable_selection(app, 1),
         KeyCode::Char('k') | KeyCode::Up => move_variable_selection(app, -1),
         KeyCode::Esc => app.set_status("variable canceled"),
-        code => app.set_status(format!(
-            "invalid variable chord v{}; use va add, vd delete, vt type, vn name, vp prompt, vj/vk select",
-            key_label(&code)
+        code => app.set_status(shortcuts::invalid_chord_message(
+            PendingCommand::Variable,
+            &key_label(&code),
         )),
     }
 }
