@@ -152,6 +152,64 @@ impl AgentKind {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfigs {
+    #[serde(default, skip_serializing_if = "CodexConfig::is_empty")]
+    pub codex: CodexConfig,
+    #[serde(default, skip_serializing_if = "CursorConfig::is_empty")]
+    pub cursor: CursorConfig,
+    #[serde(default, skip_serializing_if = "ClaudeConfig::is_empty")]
+    pub claude: ClaudeConfig,
+}
+
+impl AgentConfigs {
+    fn is_empty(&self) -> bool {
+        self == &AgentConfigs::default()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl CodexConfig {
+    fn is_empty(&self) -> bool {
+        self == &CodexConfig::default()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl CursorConfig {
+    fn is_empty(&self) -> bool {
+        self == &CursorConfig::default()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_models: Vec<String>,
+}
+
+impl ClaudeConfig {
+    fn is_empty(&self) -> bool {
+        self == &ClaudeConfig::default()
+    }
+}
+
 /// After a node runs, optionally review its output and re-run on a `revise` verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewPolicy {
@@ -421,6 +479,12 @@ pub struct Tree {
     pub max_goto_iterations: u32,
     #[serde(default)]
     pub agent: AgentKind,
+    #[serde(
+        default,
+        rename = "agents",
+        skip_serializing_if = "AgentConfigs::is_empty"
+    )]
+    pub agent_configs: AgentConfigs,
     /// Run each node in its own git worktree (when the cwd is a clean repo and the
     /// sandbox allows writes). Off => all nodes share `cwd`.
     #[serde(default = "default_true")]
@@ -441,6 +505,7 @@ impl Default for Tree {
             inject_budget: default_inject_budget(),
             max_goto_iterations: default_max_goto_iterations(),
             agent: AgentKind::default(),
+            agent_configs: AgentConfigs::default(),
             worktrees: true,
             variables: Vec::new(),
             nodes: Vec::new(),
@@ -825,6 +890,132 @@ impl Tree {
         if let Some(target) = self.get_mut(node) {
             target.blockers.retain(|b| b != blocker);
         }
+    }
+
+    /// Move a node one visual row up inside its current layout column.
+    pub fn move_node_up(&mut self, node: &NodeId) -> bool {
+        let Some(swap_with) = self.visual_row_neighbor(node, -1) else {
+            return false;
+        };
+        self.swap_node_order(node, &swap_with)
+    }
+
+    /// Move a node one visual row down inside its current layout column.
+    pub fn move_node_down(&mut self, node: &NodeId) -> bool {
+        let Some(swap_with) = self.visual_row_neighbor(node, 1) else {
+            return false;
+        };
+        self.swap_node_order(node, &swap_with)
+    }
+
+    /// Outdent a node by replacing its single concrete blocker with that
+    /// blocker's blockers. This mirrors outline editors: a child becomes a
+    /// sibling of its parent.
+    pub fn move_node_left(&mut self, node: &NodeId) -> Result<bool> {
+        let Some(current) = self.get(node) else {
+            bail!("no node `{node}`");
+        };
+        let [Blocker::Node(parent)] = current.blockers.as_slice() else {
+            if current.blockers.is_empty() {
+                return Ok(false);
+            }
+            bail!("can only move left from one concrete blocker");
+        };
+        let Some(parent_node) = self.get(parent) else {
+            bail!("node `{node}` is blocked by missing node `{parent}`");
+        };
+
+        let before = self.clone();
+        let parent_blockers = parent_node.blockers.clone();
+        if let Some(current) = self.get_mut(node) {
+            current.blockers = parent_blockers;
+        }
+        if let Err(error) = self.validate_rewire() {
+            *self = before;
+            bail!("{error}");
+        }
+        Ok(true)
+    }
+
+    /// Indent a node under the previous visible node in the same column.
+    /// This makes the grabbed node depend on that previous sibling.
+    pub fn move_node_right(&mut self, node: &NodeId) -> Result<bool> {
+        let Some(parent) = self.visual_row_neighbor(node, -1) else {
+            return Ok(false);
+        };
+
+        let before = self.clone();
+        if let Some(current) = self.get_mut(node) {
+            current.blockers = vec![Blocker::Node(parent)];
+        } else {
+            bail!("no node `{node}`");
+        }
+        if let Err(error) = self.validate_rewire() {
+            *self = before;
+            bail!("{error}");
+        }
+        Ok(true)
+    }
+
+    fn visual_row_neighbor(&self, node: &NodeId, delta: isize) -> Option<NodeId> {
+        let layout = self.layout();
+        let &(col, row) = layout.positions.get(node)?;
+        let target_row = row.checked_add_signed(delta)?;
+        self.nodes.iter().find_map(|candidate| {
+            let &(candidate_col, candidate_row) = layout.positions.get(&candidate.id)?;
+            (candidate_col == col && candidate_row == target_row).then(|| candidate.id.clone())
+        })
+    }
+
+    fn swap_node_order(&mut self, a: &NodeId, b: &NodeId) -> bool {
+        let Some(a_index) = self.nodes.iter().position(|node| &node.id == a) else {
+            return false;
+        };
+        let Some(b_index) = self.nodes.iter().position(|node| &node.id == b) else {
+            return false;
+        };
+        self.nodes.swap(a_index, b_index);
+        true
+    }
+
+    fn validate_rewire(&self) -> Result<()> {
+        if !self.blockers_exist() {
+            bail!("a node references a blocker that does not exist");
+        }
+        if !self.is_acyclic() {
+            bail!("the blocker graph contains a cycle");
+        }
+        self.validate_rewire_control_targets()
+    }
+
+    fn validate_rewire_control_targets(&self) -> Result<()> {
+        for node in &self.nodes {
+            match node.block_type {
+                BlockType::Prompt => {}
+                BlockType::Goto => {
+                    if let Some(target) = &node.goto_target {
+                        self.validate_jump_target(node, "goto_target", target)?;
+                    }
+                }
+                BlockType::If => {
+                    if let Some(target) = &node.then_target {
+                        self.validate_jump_target(node, "then_target", target)?;
+                    }
+                    if let Some(target) = &node.else_target {
+                        self.validate_jump_target(node, "else_target", target)?;
+                    }
+                }
+                BlockType::Switch => {
+                    for case in &node.switch_cases {
+                        self.validate_jump_target(node, "switch_cases.target", &case.target)?;
+                    }
+                    if let Some(target) = &node.default_target {
+                        self.validate_jump_target(node, "default_target", target)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn add_variable(&mut self) -> usize {
@@ -1290,6 +1481,44 @@ mod tests {
     }
 
     #[test]
+    fn agent_configs_round_trip_from_toml() {
+        let tree = Tree::from_toml(
+            r#"
+            [agents.codex]
+            model = "gpt-5.4"
+            effort = "xhigh"
+
+            [agents.cursor]
+            model = "gpt-5"
+
+            [agents.claude]
+            model = "opus"
+            effort = "high"
+            fallback_models = ["sonnet", "haiku"]
+
+            [[nodes]]
+            id = "1"
+            prompt = "a"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(tree.agent_configs.codex.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(tree.agent_configs.codex.effort.as_deref(), Some("xhigh"));
+        assert_eq!(tree.agent_configs.cursor.model.as_deref(), Some("gpt-5"));
+        assert_eq!(tree.agent_configs.claude.model.as_deref(), Some("opus"));
+        assert_eq!(
+            tree.agent_configs.claude.fallback_models,
+            vec!["sonnet".to_string(), "haiku".to_string()]
+        );
+
+        let toml = tree.to_toml().unwrap();
+        assert!(toml.contains("[agents.codex]"));
+        assert!(toml.contains("fallback_models"));
+        assert!(toml.contains("\"sonnet\""));
+        assert!(toml.contains("\"haiku\""));
+    }
+
+    #[test]
     fn all_blocker_expands_to_non_downstream_nodes() {
         let mut tree = tree_with(&[("1", &[]), ("2", &[]), ("3", &[]), ("4", &["3"])]);
         tree.get_mut(&NodeId::from("3")).unwrap().blockers = vec![Blocker::All];
@@ -1565,6 +1794,79 @@ mod tests {
         assert_eq!(col("2"), 1);
         assert_eq!(col("3"), 1);
         assert_eq!(col("4"), 2);
+    }
+
+    #[test]
+    fn move_node_up_down_reorders_visual_rows_in_same_column() {
+        let mut tree = tree_with(&[("1", &[]), ("2", &["1"]), ("3", &["1"])]);
+
+        assert!(tree.move_node_down(&NodeId::from("2")));
+        let layout = tree.layout();
+        assert_eq!(layout.positions[&NodeId::from("3")], (1, 0));
+        assert_eq!(layout.positions[&NodeId::from("2")], (1, 1));
+
+        assert!(tree.move_node_up(&NodeId::from("2")));
+        let layout = tree.layout();
+        assert_eq!(layout.positions[&NodeId::from("2")], (1, 0));
+        assert_eq!(layout.positions[&NodeId::from("3")], (1, 1));
+    }
+
+    #[test]
+    fn move_node_right_indents_under_previous_visual_sibling() {
+        let mut tree = tree_with(&[("1", &[]), ("2", &[])]);
+
+        assert!(tree.move_node_right(&NodeId::from("2")).unwrap());
+
+        assert_eq!(
+            tree.get(&NodeId::from("2")).unwrap().blockers,
+            vec![Blocker::Node(NodeId::from("1"))]
+        );
+        assert_eq!(tree.layout().positions[&NodeId::from("2")].0, 1);
+    }
+
+    #[test]
+    fn move_node_left_outdents_to_parent_blockers() {
+        let mut tree = tree_with(&[("1", &[]), ("2", &["1"]), ("3", &["2"])]);
+
+        assert!(tree.move_node_left(&NodeId::from("3")).unwrap());
+
+        assert_eq!(
+            tree.get(&NodeId::from("3")).unwrap().blockers,
+            vec![Blocker::Node(NodeId::from("1"))]
+        );
+        assert_eq!(tree.layout().positions[&NodeId::from("3")].0, 1);
+    }
+
+    #[test]
+    fn move_node_left_rejects_control_target_that_stops_being_upstream() {
+        let mut tree = Tree::from_toml(
+            r#"
+            [[variables]]
+            name = "should_loop"
+            type = "boolean"
+            prompt = "Whether to loop."
+
+            [[nodes]]
+            id = "1"
+            prompt = "start"
+
+            [[nodes]]
+            id = "2"
+            type = "if"
+            blockers = ["1"]
+            condition = "%should_loop"
+            then_target = "1"
+            "#,
+        )
+        .unwrap();
+
+        let error = tree.move_node_left(&NodeId::from("2")).unwrap_err();
+
+        assert!(error.to_string().contains("upstream blockers"));
+        assert_eq!(
+            tree.get(&NodeId::from("2")).unwrap().blockers,
+            vec![Blocker::Node(NodeId::from("1"))]
+        );
     }
 
     #[test]

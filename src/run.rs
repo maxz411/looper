@@ -25,6 +25,31 @@ use crate::tree::{
 };
 use crate::worktree::{MergeReport, Worktree, WorktreeInit, WorktreeManager};
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RunId(String);
+
+impl RunId {
+    fn from_number(number: u64) -> RunId {
+        RunId(format!("run-{number}"))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for RunId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodePlan {
+    text: String,
+    relative_path: String,
+}
+
 /// Lifecycle of a single node within a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -264,6 +289,8 @@ pub enum RunEvent {
     VariableStarted(String),
     VariableFinished(String, VariableEvaluation),
     Notice(String),
+    /// The run was interrupted and partial work was committed; awaiting restore/keep.
+    Paused,
     Idle,
 }
 
@@ -273,6 +300,12 @@ pub enum Command {
     Retry(NodeId),
     /// Operator guidance for a running node, applied as a follow-up turn.
     Steer(NodeId, String),
+    /// Replace the scheduler's graph with the current editor tree.
+    UpdateTree(Tree),
+    /// Stop scheduling, commit partial work, and wait for restore/keep.
+    Pause,
+    /// Merge completed run branches back into the base branch after the user keeps changes.
+    Integrate,
     Quit,
 }
 
@@ -353,6 +386,7 @@ fn print_event(event: RunEvent) {
             VariableStatus::Evaluating => println!("[%{name}] evaluating"),
         },
         RunEvent::Notice(text) => println!("-- {text} --"),
+        RunEvent::Paused => println!("-- paused --"),
         RunEvent::Idle => println!("-- idle --"),
     }
 }
@@ -386,7 +420,7 @@ struct Engine {
     tree: Arc<Tree>,
     default_agent: AgentKind,
     manager: Option<Arc<WorktreeManager>>,
-    plans: Arc<HashMap<NodeId, String>>,
+    plans: Arc<HashMap<NodeId, NodePlan>>,
     events: UnboundedSender<RunEvent>,
     done_tx: UnboundedSender<(NodeId, NodeResult)>,
     done_rx: Option<UnboundedReceiver<(NodeId, NodeResult)>>,
@@ -404,7 +438,7 @@ impl Engine {
         tree: Arc<Tree>,
         default_agent: AgentKind,
         manager: Option<Arc<WorktreeManager>>,
-        plans: Arc<HashMap<NodeId, String>>,
+        plans: Arc<HashMap<NodeId, NodePlan>>,
         events: UnboundedSender<RunEvent>,
         mut state: RunState,
         sidecar: Option<PathBuf>,
@@ -474,6 +508,12 @@ impl Engine {
                         }
                         return;
                     }
+                    Command::Pause => {
+                        self.pause().await;
+                    }
+                    Command::Integrate => {
+                        self.integrate(true).await;
+                    }
                     Command::Retry(id) => {
                         if matches!(self.state.status(&id), NodeStatus::Failed | NodeStatus::Completed) {
                             self.state.reset_node_for_rerun(&id);
@@ -487,9 +527,52 @@ impl Engine {
                         }
                     }
                     Command::Steer(id, message) => self.steer(&id, message),
+                    Command::UpdateTree(tree) => {
+                        self.update_tree(tree).await;
+                    }
                 },
                 else => return,
             }
+        }
+    }
+
+    /// Adopt a validated editor tree while a run is alive. Existing node state is
+    /// preserved by id; new nodes start pending, and removed nodes are dropped from
+    /// runtime maps after any in-flight task is aborted.
+    async fn update_tree(&mut self, tree: Tree) {
+        if let Err(error) = tree.validate() {
+            let _ = self.events.send(RunEvent::Notice(format!(
+                "live tree update rejected: invalid graph: {error}"
+            )));
+            return;
+        }
+
+        let next_ids: HashSet<NodeId> = tree.nodes.iter().map(|node| node.id.clone()).collect();
+        for removed in self
+            .tree
+            .nodes
+            .iter()
+            .map(|node| node.id.clone())
+            .filter(|id| !next_ids.contains(id))
+            .collect::<Vec<_>>()
+        {
+            if let Some(handle) = self.handles.remove(&removed) {
+                handle.abort();
+            }
+            self.steer_txs.remove(&removed);
+        }
+
+        sync_state_to_tree(&tree, &mut self.state);
+        self.tree = Arc::new(tree);
+        self.integrated = false;
+        self.save();
+        let _ = self
+            .events
+            .send(RunEvent::Notice("live tree updated".to_string()));
+
+        if !self.state.any_running() {
+            let outcome = self.reconcile(false).await;
+            self.report_scheduler_stop(outcome);
         }
     }
 
@@ -640,7 +723,7 @@ impl Engine {
         let agent = self
             .agents
             .entry(kind)
-            .or_insert_with(|| build_agent(kind))
+            .or_insert_with(|| build_agent(kind, &tree.agent_configs))
             .clone();
 
         // The prompt head (node prompt + tree outline) is fixed; the upstream
@@ -707,49 +790,60 @@ impl Engine {
     /// Recompute everything after a batch: merge finished branches, then re-derive
     /// the workflow variables from the settled run snapshot.
     async fn settle(&mut self) {
-        self.integrate().await;
+        self.integrate(false).await;
         self.evaluate_variables().await;
     }
 
     /// Merge completed sink branches back into the base branch once everything settles.
-    async fn integrate(&mut self) {
+    async fn integrate(&mut self, partial: bool) {
         let Some(manager) = self.manager.clone() else {
             return;
         };
         if self.integrated {
             return;
         }
-        let all_done = self
-            .tree
-            .nodes
-            .iter()
-            .all(|n| self.state.status(&n.id) == NodeStatus::Completed);
-        if !self.tree.nodes.is_empty() && !all_done {
-            return; // leave branches alone if the run did not fully succeed
+        if !partial {
+            let all_done = self
+                .tree
+                .nodes
+                .iter()
+                .all(|n| self.state.status(&n.id) == NodeStatus::Completed);
+            if !self.tree.nodes.is_empty() && !all_done {
+                return; // leave branches alone if the run did not fully succeed
+            }
+        } else {
+            if let Ok(committed) = manager.commit_dirty_worktrees().await {
+                for (id, branch) in committed {
+                    self.state.branch.insert(id, branch);
+                }
+                self.save();
+            }
+            if self.state.branch.is_empty() {
+                let _ = self
+                    .events
+                    .send(RunEvent::Notice("nothing to integrate".to_string()));
+                return;
+            }
         }
         self.integrated = true;
 
         let tree = self.tree.clone();
-        for node in &tree.nodes {
-            let is_sink = !tree.nodes.iter().any(|other| {
-                other
-                    .blockers
-                    .iter()
-                    .any(|blocker| blocker.node() == Some(&node.id))
-            });
-            let Some(branch) = self.state.branch.get(&node.id) else {
-                continue;
-            };
-            if !is_sink {
-                continue;
-            }
-            match manager.merge_to_base(branch).await {
+        let branches = if partial {
+            branch_merge_order(&tree, &self.state.branch)
+        } else {
+            sink_branch_merge_order(&tree, &self.state.branch)
+        };
+        for (node_id, branch) in branches {
+            match manager.merge_to_base(&branch).await {
                 Ok(report) => {
                     let _ = self.events.send(RunEvent::Notice(if report.clean {
-                        format!("integrated {branch} into {}", manager.base_branch())
+                        format!(
+                            "integrated {branch} ({node_id}) into {}",
+                            manager.base_branch()
+                        )
                     } else {
                         format!(
-                            "{branch}: {} conflicts merging to base",
+                            "{branch} ({node_id}): {} conflicts merging to base",
                             report.conflicts.len()
                         )
                     }));
@@ -761,6 +855,32 @@ impl Engine {
                 }
             }
         }
+        let _ = manager.remove_run_worktrees().await;
+    }
+
+    /// Interrupt the run: stop in-flight nodes and commit any dirty worktrees.
+    async fn pause(&mut self) {
+        for (_, handle) in self.handles.drain() {
+            handle.abort();
+        }
+        self.steer_txs.clear();
+        self.state.reset_running();
+        if let Some(manager) = &self.manager {
+            match manager.commit_dirty_worktrees().await {
+                Ok(committed) => {
+                    for (id, branch) in committed {
+                        self.state.branch.insert(id, branch);
+                    }
+                }
+                Err(error) => {
+                    let _ = self
+                        .events
+                        .send(RunEvent::Notice(format!("partial commit failed: {error}")));
+                }
+            }
+        }
+        self.save();
+        let _ = self.events.send(RunEvent::Paused);
     }
 
     /// Re-derive every workflow variable from the settled snapshot, skipping any
@@ -795,7 +915,7 @@ impl Engine {
             let agent = self
                 .agents
                 .entry(kind)
-                .or_insert_with(|| build_agent(kind))
+                .or_insert_with(|| build_agent(kind, &tree.agent_configs))
                 .clone();
             let result = evaluate_variable(agent.as_ref(), &tree, variable, inputs).await;
 
@@ -1110,6 +1230,40 @@ fn sync_variable_state(tree: &Tree, state: &mut RunState) {
     }
 }
 
+fn sync_state_to_tree(tree: &Tree, state: &mut RunState) {
+    let ids: HashSet<NodeId> = tree.nodes.iter().map(|node| node.id.clone()).collect();
+    state.status.retain(|id, _| ids.contains(id));
+    state.output.retain(|id, _| ids.contains(id));
+    state.session.retain(|id, _| ids.contains(id));
+    state.branch.retain(|id, _| ids.contains(id));
+    state.goto_visits.retain(|id, _| ids.contains(id));
+    state.usage.retain(|id, _| ids.contains(id));
+    for node in &tree.nodes {
+        state
+            .status
+            .entry(node.id.clone())
+            .or_insert(NodeStatus::Pending);
+    }
+    sync_variable_state(tree, state);
+}
+
+async fn create_run_directory(
+    cwd: &Path,
+    events: &UnboundedSender<RunEvent>,
+) -> Option<RunDirectory> {
+    match RunDirectory::create(cwd).await {
+        Ok(run_dir) => {
+            let _ = events.send(RunEvent::Notice(format!("run id {}", run_dir.id())));
+            Some(run_dir)
+        }
+        Err(error) => {
+            let _ = events.send(RunEvent::Notice(format!("run setup failed: {error}")));
+            let _ = events.send(RunEvent::Idle);
+            None
+        }
+    }
+}
+
 /// Drive `tree` to completion. With `exit_when_idle` the loop returns once nothing
 /// is running (headless); otherwise it stays alive for retries until `Quit`.
 pub async fn run(
@@ -1121,7 +1275,10 @@ pub async fn run(
     exit_when_idle: bool,
     sidecar: Option<PathBuf>,
 ) {
-    let manager = build_manager(&tree, &events).await;
+    let Some(run_dir) = create_run_directory(&tree.cwd, &events).await else {
+        return;
+    };
+    let manager = build_manager(&tree, run_dir.id(), &events).await;
     Engine::new(
         tree,
         default_agent,
@@ -1140,15 +1297,19 @@ pub async fn run(
 pub async fn run_planned(
     tree: Arc<Tree>,
     default_agent: AgentKind,
-    state: RunState,
+    mut state: RunState,
     events: UnboundedSender<RunEvent>,
     mut commands: UnboundedReceiver<Command>,
     exit_when_idle: bool,
     sidecar: Option<PathBuf>,
 ) {
-    let manager = build_manager(&tree, &events).await;
+    let Some(run_dir) = create_run_directory(&tree.cwd, &events).await else {
+        return;
+    };
+    let manager = build_manager(&tree, run_dir.id(), &events).await;
+    let mut live_tree = tree.clone();
     let plans = {
-        let mut planning = Box::pin(write_run_plans(&tree, default_agent, &events));
+        let mut planning = Box::pin(write_run_plans(&tree, &run_dir, default_agent, &events));
         loop {
             tokio::select! {
                 result = &mut planning => break result,
@@ -1159,11 +1320,34 @@ pub async fn run_planned(
                         let _ = events.send(RunEvent::Idle);
                         return;
                     }
+                    Command::Pause => {
+                        let _ = events.send(RunEvent::Notice("planning interrupted".to_string()));
+                        reset_planning_visuals(&tree, &events);
+                        let _ = events.send(RunEvent::Paused);
+                        return;
+                    }
+                    Command::Integrate => {
+                        let _ = events.send(RunEvent::Notice("nothing to integrate".to_string()));
+                    }
                     Command::Retry(id) | Command::Steer(id, _) => {
                         let _ = events.send(RunEvent::Notice(format!(
                             "ignored command for node `{id}` while planning"
                         )));
                     }
+                    Command::UpdateTree(updated) => match updated.validate() {
+                        Ok(()) => {
+                            sync_state_to_tree(&updated, &mut state);
+                            live_tree = Arc::new(updated);
+                            let _ = events.send(RunEvent::Notice(
+                                "live tree update will apply after planning".to_string(),
+                            ));
+                        }
+                        Err(error) => {
+                            let _ = events.send(RunEvent::Notice(format!(
+                                "live tree update rejected: invalid graph: {error}"
+                            )));
+                        }
+                    },
                 },
             }
         }
@@ -1180,9 +1364,17 @@ pub async fn run_planned(
 
     reset_planning_visuals(&tree, &events);
 
-    Engine::new(tree, default_agent, manager, plans, events, state, sidecar)
-        .drive(commands, exit_when_idle)
-        .await;
+    Engine::new(
+        live_tree,
+        default_agent,
+        manager,
+        plans,
+        events,
+        state,
+        sidecar,
+    )
+    .drive(commands, exit_when_idle)
+    .await;
 }
 
 /// Clear every node's transient run visuals: after planning finishes (before the
@@ -1197,13 +1389,14 @@ const PLAN_WRITE_ATTEMPTS: usize = 3;
 
 async fn write_run_plans(
     tree: &Tree,
+    run_dir: &RunDirectory,
     default_agent: AgentKind,
     events: &UnboundedSender<RunEvent>,
-) -> Result<HashMap<NodeId, String>> {
-    let plan_dir = tree.cwd.join(".looper");
-    tokio::fs::create_dir_all(&plan_dir)
-        .await
-        .with_context(|| format!("failed to create plan directory {}", plan_dir.display()))?;
+) -> Result<HashMap<NodeId, NodePlan>> {
+    let _ = events.send(RunEvent::Notice(format!(
+        "writing plans in {}",
+        run_dir.relative
+    )));
 
     let order = planning_order(tree)?;
     let outline = tree.prompt_outline();
@@ -1217,10 +1410,9 @@ async fn write_run_plans(
         let kind = node.agent.unwrap_or(default_agent);
         let agent = agents
             .entry(kind)
-            .or_insert_with(|| build_agent(kind))
+            .or_insert_with(|| build_agent(kind, &tree.agent_configs))
             .clone();
-        let plan_file = plan_file_path(&plan_dir, &id)?;
-        remove_previous_plan(&plan_file.path).await?;
+        let plan_file = run_dir.plan_file(&id)?;
 
         let parent_plans = render_parent_plans(tree, node, &plans);
         let _ = events.send(RunEvent::PlanStarted(id.clone()));
@@ -1241,7 +1433,13 @@ async fn write_run_plans(
         .await
         {
             Ok(plan) => {
-                plans.insert(id.clone(), plan);
+                plans.insert(
+                    id.clone(),
+                    NodePlan {
+                        text: plan,
+                        relative_path: plan_file.relative.clone(),
+                    },
+                );
                 let _ = events.send(RunEvent::Transcript(
                     id.clone(),
                     AgentEvent::SystemMsg(format!("wrote {}", plan_file.relative)),
@@ -1365,7 +1563,7 @@ fn node_plan_summary(node: &Node) -> String {
     )
 }
 
-fn render_parent_plans(tree: &Tree, node: &Node, plans: &HashMap<NodeId, String>) -> String {
+fn render_parent_plans(tree: &Tree, node: &Node, plans: &HashMap<NodeId, NodePlan>) -> String {
     let blockers = tree.effective_blockers(node);
     if blockers.is_empty() {
         return "none".to_string();
@@ -1380,8 +1578,9 @@ fn render_parent_plans(tree: &Tree, node: &Node, plans: &HashMap<NodeId, String>
             continue;
         };
         rendered.push(format!(
-            "<parent_plan node=\"{blocker}\">\n{}\n</parent_plan>",
-            plan.trim_end()
+            "<parent_plan node=\"{blocker}\" path=\"{}\">\n{}\n</parent_plan>",
+            plan.relative_path,
+            plan.text.trim_end()
         ));
     }
     rendered.join("\n\n")
@@ -1396,28 +1595,84 @@ async fn read_written_plan(path: &Path) -> Result<Option<String>> {
     }
 }
 
-async fn remove_previous_plan(path: &Path) -> Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("failed to remove {}", path.display())),
-    }
-}
-
-/// Where a node's compatibility plan lives: the absolute path it is saved to and
-/// the `.looper/<id>_plan.md` form shown to the agent in prompts.
-struct PlanFile {
+/// The per-run directory under `.looper`. Planned runs store compatibility
+/// plans here; plain runs still claim a directory so local run ids stay
+/// incremental across process restarts.
+struct RunDirectory {
+    id: RunId,
     path: PathBuf,
     relative: String,
 }
 
-fn plan_file_path(plan_dir: &Path, id: &NodeId) -> Result<PlanFile> {
-    let filename = plan_filename(id)?;
-    let relative = format!(".looper/{filename}");
-    Ok(PlanFile {
-        path: plan_dir.join(filename),
-        relative,
-    })
+impl RunDirectory {
+    async fn create(cwd: &Path) -> Result<RunDirectory> {
+        let root = cwd.join(".looper");
+        tokio::fs::create_dir_all(&root).await.with_context(|| {
+            format!("failed to create looper state directory {}", root.display())
+        })?;
+
+        let mut number = next_run_number(&root).await?;
+        loop {
+            let id = RunId::from_number(number);
+            let relative = format!(".looper/{id}");
+            let path = root.join(id.as_str());
+            match tokio::fs::create_dir(&path).await {
+                Ok(()) => return Ok(RunDirectory { id, path, relative }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    number += 1;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("failed to create run directory {}", path.display())
+                    });
+                }
+            }
+        }
+    }
+
+    fn id(&self) -> &RunId {
+        &self.id
+    }
+
+    fn plan_file(&self, id: &NodeId) -> Result<PlanFile> {
+        let filename = plan_filename(id)?;
+        Ok(PlanFile {
+            path: self.path.join(&filename),
+            relative: format!("{}/{}", self.relative, filename),
+        })
+    }
+}
+
+async fn next_run_number(root: &Path) -> Result<u64> {
+    let mut entries = tokio::fs::read_dir(root)
+        .await
+        .with_context(|| format!("failed to read looper state directory {}", root.display()))?;
+    let mut max_seen = 0;
+
+    while let Some(entry) = entries.next_entry().await? {
+        if !entry.file_type().await?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(number) = name.strip_prefix("run-") else {
+            continue;
+        };
+        if let Ok(number) = number.parse::<u64>() {
+            max_seen = max_seen.max(number);
+        }
+    }
+
+    Ok(max_seen + 1)
+}
+
+/// Where a node's compatibility plan lives: the absolute path it is saved to and
+/// the `.looper/<run_id>/<id>_plan.md` form shown to the agent in prompts.
+struct PlanFile {
+    path: PathBuf,
+    relative: String,
 }
 
 fn plan_filename(id: &NodeId) -> Result<String> {
@@ -1467,15 +1722,88 @@ fn planning_order(tree: &Tree) -> Result<Vec<NodeId>> {
     Ok(order)
 }
 
+fn sink_branch_merge_order(
+    tree: &Tree,
+    branches: &HashMap<NodeId, String>,
+) -> Vec<(NodeId, String)> {
+    tree.nodes
+        .iter()
+        .filter(|node| {
+            branches.contains_key(&node.id)
+                && !tree.nodes.iter().any(|other| {
+                    other
+                        .blockers
+                        .iter()
+                        .any(|blocker| blocker.node() == Some(&node.id))
+                })
+        })
+        .map(|node| (node.id.clone(), branches[&node.id].clone()))
+        .collect()
+}
+
+fn branch_merge_order(tree: &Tree, branches: &HashMap<NodeId, String>) -> Vec<(NodeId, String)> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let ids: HashSet<NodeId> = branches.keys().cloned().collect();
+    let mut indegree: HashMap<NodeId, usize> = ids.iter().map(|id| (id.clone(), 0)).collect();
+    let mut dependents: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+
+    for node in &tree.nodes {
+        if !ids.contains(&node.id) {
+            continue;
+        }
+        for blocker in tree.effective_blockers(node) {
+            if ids.contains(&blocker) {
+                *indegree.get_mut(&node.id).unwrap() += 1;
+                dependents.entry(blocker).or_default().push(node.id.clone());
+            }
+        }
+    }
+
+    let mut ready: VecDeque<NodeId> = indegree
+        .iter()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    ready
+        .make_contiguous()
+        .sort_by(|a, b| node_index(tree, a).cmp(&node_index(tree, b)));
+
+    let mut ordered = Vec::with_capacity(branches.len());
+    while let Some(id) = ready.pop_front() {
+        if let Some(branch) = branches.get(&id) {
+            ordered.push((id.clone(), branch.clone()));
+        }
+        if let Some(deps) = dependents.get(&id) {
+            for dep in deps {
+                let degree = indegree.get_mut(dep).expect("dependent node in branch set");
+                *degree -= 1;
+                if *degree == 0 {
+                    ready.push_back(dep.clone());
+                }
+            }
+        }
+    }
+    ordered
+}
+
+fn node_index(tree: &Tree, id: &NodeId) -> usize {
+    tree.nodes
+        .iter()
+        .position(|node| &node.id == id)
+        .unwrap_or(usize::MAX)
+}
+
 /// Build a worktree manager when the tree opts in and the cwd supports it.
 async fn build_manager(
     tree: &Tree,
+    run_id: &RunId,
     events: &UnboundedSender<RunEvent>,
 ) -> Option<Arc<WorktreeManager>> {
     if !tree.worktrees || tree.sandbox == SandboxMode::ReadOnly {
         return None;
     }
-    match WorktreeManager::try_new(&tree.cwd).await {
+    match WorktreeManager::try_new_with_run_id(&tree.cwd, run_id.as_str()).await {
         Ok(WorktreeInit::Ready(manager)) => Some(Arc::new(manager)),
         Ok(WorktreeInit::Unavailable(reason)) => {
             let _ = events.send(RunEvent::Notice(format!("worktrees off: {reason}")));
@@ -2199,17 +2527,17 @@ fn render_injection_block(block: &InjectionBlock, output: &str) -> String {
 
 /// The prompt minus any upstream context: the node's own prompt, its identity,
 /// and the workflow outline.
-fn compose_head(node: &Node, prompt_outline: &str, plan: Option<&String>) -> String {
+fn compose_head(node: &Node, prompt_outline: &str, plan: Option<&NodePlan>) -> String {
     let mut sections = Vec::new();
     if !node.prompt.trim().is_empty() {
         sections.push(node.prompt.clone());
     }
 
-    if let Some(plan) = plan.filter(|plan| !plan.trim().is_empty()) {
+    if let Some(plan) = plan.filter(|plan| !plan.text.trim().is_empty()) {
         sections.push(format!(
-            "Compatibility plan from .looper/{}_plan.md:\n{}",
-            node.id,
-            plan.trim_end()
+            "Compatibility plan from {}:\n{}",
+            plan.relative_path,
+            plan.text.trim_end()
         ));
     }
 
@@ -2305,16 +2633,59 @@ mod tests {
     fn compose_head_includes_saved_plan_before_tree_context() {
         let mut node = node("2", vec![]);
         node.prompt = "Implement the worker.".to_string();
-        let plan = "Use the shared scheduler contract.".to_string();
+        let plan = NodePlan {
+            text: "Use the shared scheduler contract.".to_string(),
+            relative_path: ".looper/run-test/2_plan.md".to_string(),
+        };
 
         let head = compose_head(&node, "<node id=\"2\">...</node>", Some(&plan));
 
-        assert!(head.contains("Compatibility plan from .looper/2_plan.md"));
+        assert!(head.contains("Compatibility plan from .looper/run-test/2_plan.md"));
         assert!(head.contains("Use the shared scheduler contract."));
         assert!(
             head.find("Implement the worker.").unwrap() < head.find("Compatibility plan").unwrap()
         );
         assert!(head.find("Compatibility plan").unwrap() < head.find("Current node:").unwrap());
+    }
+
+    #[test]
+    fn plan_file_paths_live_under_the_run_directory() {
+        let dir = RunDirectory {
+            id: RunId::from_number(7),
+            path: PathBuf::from("/repo/.looper/run-test"),
+            relative: ".looper/run-test".to_string(),
+        };
+
+        let plan_file = dir.plan_file(&NodeId::from("2")).unwrap();
+
+        assert_eq!(
+            plan_file.path,
+            PathBuf::from("/repo/.looper/run-test/2_plan.md")
+        );
+        assert_eq!(plan_file.relative, ".looper/run-test/2_plan.md");
+    }
+
+    #[tokio::test]
+    async fn run_directories_use_next_incremental_id() {
+        let cwd = std::env::temp_dir().join(format!(
+            "looper-run-dir-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir_all(&cwd).await.unwrap();
+
+        let first = RunDirectory::create(&cwd).await.unwrap();
+        let second = RunDirectory::create(&cwd).await.unwrap();
+
+        assert_eq!(first.id().as_str(), "run-1");
+        assert_eq!(first.relative, ".looper/run-1");
+        assert_eq!(second.id().as_str(), "run-2");
+        assert_eq!(second.relative, ".looper/run-2");
+
+        let _ = tokio::fs::remove_dir_all(&cwd).await;
     }
 
     #[test]
@@ -2430,6 +2801,121 @@ mod tests {
 
         assert!(finished_1 < finished_2);
         assert!(finished_2 < started_3);
+    }
+
+    struct HoldingAgent {
+        release_first: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Agent for HoldingAgent {
+        fn name(&self) -> &'static str {
+            "holding"
+        }
+
+        fn supports_resume(&self) -> bool {
+            false
+        }
+
+        fn supports_plan(&self) -> bool {
+            false
+        }
+
+        async fn engage(
+            &self,
+            req: AgentRequest,
+            _sink: crate::agent::EventSink,
+        ) -> Result<AgentOutcome> {
+            let id = req.prompt.lines().next().unwrap_or("").trim().to_string();
+            if id == "1" {
+                self.release_first.notified().await;
+            }
+            Ok(AgentOutcome {
+                final_message: format!("{id} done"),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn update_tree_schedules_nodes_added_during_live_run() {
+        let tree = Tree {
+            nodes: vec![node("1", vec![])],
+            ..Tree::default()
+        };
+        let state = RunState::new(&tree);
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let mut engine = Engine::new(
+            Arc::new(tree.clone()),
+            AgentKind::Codex,
+            None,
+            Arc::new(HashMap::new()),
+            events,
+            state,
+            None,
+        );
+        engine.agents.insert(
+            AgentKind::Codex,
+            Arc::new(HoldingAgent {
+                release_first: release_first.clone(),
+            }),
+        );
+
+        let drive = tokio::spawn(async move {
+            engine.drive(command_rx, true).await;
+        });
+
+        let mut seen = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .expect("timed out waiting for node 1 to start")
+                .expect("run event channel closed before node 1 started");
+            let started_first = matches!(&event, RunEvent::Started(id) if id == &NodeId::from("1"));
+            seen.push(event);
+            if started_first {
+                break;
+            }
+        }
+
+        let updated = Tree {
+            nodes: vec![
+                node("1", vec![]),
+                node("2", vec![Blocker::Node(NodeId::from("1"))]),
+            ],
+            ..tree
+        };
+        commands
+            .send(Command::UpdateTree(updated))
+            .expect("live tree update command should send");
+        release_first.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), drive)
+            .await
+            .expect("run did not finish after dynamic node update")
+            .expect("run task panicked");
+
+        while let Ok(event) = event_rx.try_recv() {
+            seen.push(event);
+        }
+
+        let updated = event_position(
+            &seen,
+            |event| matches!(event, RunEvent::Notice(text) if text == "live tree updated"),
+        );
+        let started_second = event_position(
+            &seen,
+            |event| matches!(event, RunEvent::Started(id) if id == &NodeId::from("2")),
+        );
+        let finished_second = event_position(
+            &seen,
+            |event| matches!(event, RunEvent::Finished(id, NodeStatus::Completed) if id == &NodeId::from("2")),
+        );
+
+        assert!(updated < started_second);
+        assert!(started_second < finished_second);
     }
 
     fn event_position(events: &[RunEvent], matches: impl Fn(&RunEvent) -> bool) -> usize {
@@ -2699,6 +3185,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("expected integer variable value"));
+    }
+
+    #[test]
+    fn branch_merge_order_respects_blocker_dependencies() {
+        let tree = Tree {
+            nodes: vec![
+                node("1", vec![]),
+                node("2", vec![Blocker::Node(NodeId::from("1"))]),
+                node("3", vec![Blocker::Node(NodeId::from("2"))]),
+            ],
+            ..Tree::default()
+        };
+        let branches = HashMap::from([
+            (NodeId::from("1"), "looper/run/1".to_string()),
+            (NodeId::from("2"), "looper/run/2".to_string()),
+        ]);
+        let ordered = branch_merge_order(&tree, &branches)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, vec![NodeId::from("1"), NodeId::from("2")]);
     }
 
     #[test]

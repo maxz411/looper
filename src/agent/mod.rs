@@ -18,7 +18,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::tree::{AgentKind, SandboxMode};
+use crate::tree::{AgentConfigs, AgentKind, SandboxMode};
 
 /// An opaque conversation/session id handed back by an agent and used to resume.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -162,10 +162,10 @@ pub trait Agent: Send + Sync {
 }
 
 /// Construct the agent backing a given [`AgentKind`].
-pub fn build_agent(kind: AgentKind) -> Arc<dyn Agent> {
+pub fn build_agent(kind: AgentKind, configs: &AgentConfigs) -> Arc<dyn Agent> {
     match kind {
-        AgentKind::Codex => Arc::new(codex::CodexAgent),
-        AgentKind::Cursor => Arc::new(cursor::CursorAgent),
-        AgentKind::Claude => Arc::new(claude::ClaudeAgent),
+        AgentKind::Codex => Arc::new(codex::CodexAgent::new(configs.codex.clone())),
+        AgentKind::Cursor => Arc::new(cursor::CursorAgent::new(configs.cursor.clone())),
+        AgentKind::Claude => Arc::new(claude::ClaudeAgent::new(configs.claude.clone())),
     }
 }

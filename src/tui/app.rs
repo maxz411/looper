@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -118,6 +120,7 @@ pub struct EditorState {
     pub preferred_column: Option<usize>,
     pub pending: Option<PendingCommand>,
     pub picker: Option<Picker>,
+    pub grabbed: Option<NodeId>,
 }
 
 impl Default for EditorState {
@@ -130,6 +133,7 @@ impl Default for EditorState {
             preferred_column: None,
             pending: None,
             picker: None,
+            grabbed: None,
         }
     }
 }
@@ -180,12 +184,18 @@ impl RunView {
             .unwrap_or(NodeStatus::Pending)
     }
 
-    /// Drop per-node state for nodes that no longer exist after a structural edit
-    /// and re-seed variables; surviving nodes keep their status/phase/branch.
+    /// Sync per-node state after a structural edit: surviving nodes keep their
+    /// status/phase/branch, removed nodes are dropped, and new nodes start
+    /// pending. Variables are re-seeded for the edited tree.
     pub(super) fn retain_existing(&mut self, tree: &Tree) {
         self.statuses.retain(|id, _| tree.get(id).is_some());
         self.phases.retain(|id, _| tree.get(id).is_some());
         self.branches.retain(|id, _| tree.get(id).is_some());
+        for node in &tree.nodes {
+            self.statuses
+                .entry(node.id.clone())
+                .or_insert(NodeStatus::Pending);
+        }
         self.variables = VariableEvaluation::pending_map(tree);
     }
 
@@ -228,6 +238,7 @@ pub struct App {
     pub review_tx: review::ReviewEventSink,
     pub checkpoint: Option<Checkpoint>,
     pub restore_modal: bool,
+    pub quit_confirm_modal: bool,
     /// When set, the runner is capturing a steering message for `selected`.
     pub steer: Option<String>,
     /// While true, selection follows whichever node most recently started; any
@@ -280,6 +291,7 @@ impl App {
             review_tx,
             checkpoint: None,
             restore_modal: false,
+            quit_confirm_modal: false,
             steer: None,
             follow: true,
             run: None,
@@ -305,6 +317,10 @@ impl App {
     /// handlers (which do not otherwise know the terminal size).
     pub fn set_viewport(&mut self, area: Rect) {
         self.viewport = area;
+    }
+
+    pub fn viewport(&self) -> Rect {
+        self.viewport
     }
 
     /// The graph pane's inner rect and the laid-out card positions, given the last
@@ -346,7 +362,7 @@ impl App {
     }
 
     /// Pan the graph so the selected node is fully visible (called after navigation).
-    fn scroll_to_selected(&mut self) {
+    pub fn scroll_to_selected(&mut self) {
         let Some(selected) = self.selected.clone() else {
             return;
         };
@@ -386,6 +402,17 @@ impl App {
 
     pub fn on_key(&mut self, key: KeyEvent) {
         if self.mode != Mode::Review && key.kind != KeyEventKind::Press {
+            return;
+        }
+        if self.quit_confirm_modal {
+            if key.kind != KeyEventKind::Press {
+                return;
+            }
+            self.quit_confirm_key(key);
+            return;
+        }
+        if key.kind == KeyEventKind::Press && is_ctrl_c(key) {
+            self.request_quit();
             return;
         }
         if self.restore_modal {
@@ -535,6 +562,7 @@ impl App {
             return;
         }
         if self.mode == Mode::Review {
+            review::on_mouse(self, mouse, area);
             return;
         }
         let wheel = match mouse.kind {
@@ -571,13 +599,16 @@ impl App {
     }
 
     fn runner_key(&mut self, key: KeyEvent) {
-        use ratatui::crossterm::event::KeyCode;
         match key.code {
-            KeyCode::Char('q') => {
-                self.stop_run();
-                self.quit = true;
+            KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Char('e') => {
+                self.mode = Mode::Editor;
+                if self.has_in_flight_work() {
+                    self.set_status("live edit: add nodes or edit prompts that have not started");
+                } else {
+                    self.set_status("editor");
+                }
             }
-            KeyCode::Char('e') => self.mode = Mode::Editor,
             KeyCode::Char('c') => self.enter_select_mode(),
             KeyCode::Char('x') => self.interrupt_run(),
             KeyCode::Char('R') => {
@@ -673,14 +704,88 @@ impl App {
     }
 
     fn restore_key(&mut self, key: KeyEvent) {
-        use ratatui::crossterm::event::KeyCode;
         match key.code {
             KeyCode::Char('r') | KeyCode::Char('y') | KeyCode::Enter => self.restore_checkpoint(),
-            KeyCode::Char('n') | KeyCode::Esc => {
-                self.restore_modal = false;
-                self.set_status("interrupted; checkpoint kept");
-            }
+            KeyCode::Char('n') | KeyCode::Esc => self.keep_changes(),
             _ => {}
+        }
+    }
+
+    pub fn request_quit(&mut self) {
+        if self.has_in_flight_work() {
+            self.quit_confirm_modal = true;
+            self.set_status("run in progress; confirm quit?");
+            return;
+        }
+        self.confirm_quit();
+    }
+
+    fn confirm_quit(&mut self) {
+        self.quit_confirm_modal = false;
+        self.stop_run();
+        self.quit = true;
+    }
+
+    fn cancel_quit(&mut self) {
+        self.quit_confirm_modal = false;
+        self.set_status("quit canceled");
+    }
+
+    fn quit_confirm_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('y') | KeyCode::Enter => self.confirm_quit(),
+            KeyCode::Char('n') | KeyCode::Esc => self.cancel_quit(),
+            _ if is_ctrl_c(key) => self.confirm_quit(),
+            _ => {}
+        }
+    }
+
+    fn has_in_flight_work(&self) -> bool {
+        self.run_view
+            .statuses
+            .values()
+            .any(|status| *status == NodeStatus::Running)
+            || self
+                .run_view
+                .variables
+                .values()
+                .any(|result| result.status == VariableStatus::Evaluating)
+    }
+
+    pub fn live_editing(&self) -> bool {
+        self.mode == Mode::Editor && self.run.is_some() && self.has_in_flight_work()
+    }
+
+    pub fn node_started(&self, id: &NodeId) -> bool {
+        self.status_of(id) != NodeStatus::Pending
+            || self.run_view.phases.contains_key(id)
+            || self.run_view.branches.contains_key(id)
+    }
+
+    pub fn selected_node_live_editable(&self) -> bool {
+        let Some(id) = self.selected.as_ref() else {
+            return false;
+        };
+        !self.live_editing() || !self.node_started(id)
+    }
+
+    fn keep_changes(&mut self) {
+        self.restore_modal = false;
+        self.checkpoint = None;
+        if self.run.is_some() {
+            self.send_command(Command::Integrate);
+            self.set_status("keeping changes; integrating branches");
+        } else {
+            self.set_status("interrupted; checkpoint kept");
+        }
+    }
+
+    fn offer_restore_modal(&mut self, reason: &str) {
+        if self.checkpoint.is_some() {
+            self.restore_modal = true;
+            self.set_status(format!("{reason}; restore checkpoint?"));
+        } else {
+            self.set_status(format!("{reason}; no git checkpoint"));
         }
     }
 
@@ -781,16 +886,10 @@ impl App {
             self.set_status("nothing running");
             return;
         }
-        self.stop_run();
+        self.send_command(Command::Pause);
         self.run_view.clear_running();
         self.started_at.clear();
         self.run_started = None;
-        if self.checkpoint.is_some() {
-            self.restore_modal = true;
-            self.set_status("interrupted; restore checkpoint?");
-        } else {
-            self.set_status("interrupted; no git checkpoint");
-        }
     }
 
     fn restore_checkpoint(&mut self) {
@@ -817,6 +916,21 @@ impl App {
         if let Some(handle) = &self.run {
             let _ = handle.commands.send(command);
         }
+    }
+
+    pub fn sync_live_run_tree(&mut self) {
+        if self.run.is_none() {
+            return;
+        }
+        if let Err(error) = self.tree.validate() {
+            self.set_status(format!(
+                "live run not updated: invalid graph after edit: {error}"
+            ));
+            return;
+        }
+        self.run_view.retain_existing(&self.tree);
+        self.send_command(Command::UpdateTree(self.tree.clone()));
+        self.set_status("live run update queued");
     }
 
     pub fn on_run_event(&mut self, event: RunEvent) {
@@ -905,8 +1019,24 @@ impl App {
                     ));
                 }
             }
-            RunEvent::Notice(text) => self.set_status(text),
-            RunEvent::Idle => self.set_idle_status(),
+            RunEvent::Notice(text) => {
+                if text.starts_with("integrated ") {
+                    self.run_view.branches.clear();
+                }
+                self.set_status(text);
+            }
+            RunEvent::Paused => self.offer_restore_modal("interrupted"),
+            RunEvent::Idle => {
+                self.set_idle_status();
+                if self
+                    .run_view
+                    .statuses
+                    .values()
+                    .any(|status| *status == NodeStatus::Failed)
+                {
+                    self.offer_restore_modal("run failed");
+                }
+            }
         }
     }
 
@@ -1072,17 +1202,29 @@ impl App {
     }
 
     pub fn selected_transcript_len(&self) -> usize {
+        let (width, _) = self.transcript_inner_size();
+        self.selected_transcript_visual_rows(width)
+    }
+
+    pub fn selected_transcript_visual_rows(&self, width: usize) -> usize {
         let Some(selected) = self.selected.as_ref() else {
             return 0;
         };
         self.transcript
             .iter()
             .filter(|t| &t.node == selected)
-            .count()
+            .map(|t| transcript_visual_rows(&t.text, width))
+            .sum()
     }
 
     pub fn max_transcript_scroll(&self) -> usize {
-        self.selected_transcript_len().saturating_sub(1)
+        let (width, height) = self.transcript_inner_size();
+        self.max_transcript_scroll_for(width, height)
+    }
+
+    pub fn max_transcript_scroll_for(&self, width: usize, height: usize) -> usize {
+        self.selected_transcript_visual_rows(width)
+            .saturating_sub(height)
     }
 
     fn scroll_transcript(&mut self, delta: isize) {
@@ -1100,6 +1242,14 @@ impl App {
 
     fn clamp_transcript_scroll(&mut self) {
         self.transcript_scroll = self.transcript_scroll.min(self.max_transcript_scroll());
+    }
+
+    fn transcript_inner_size(&self) -> (usize, usize) {
+        let area = transcript_area(self, self.viewport);
+        (
+            area.width.saturating_sub(2).max(1) as usize,
+            area.height.saturating_sub(2).max(1) as usize,
+        )
     }
 
     fn node_at(&self, x: u16, y: u16, area: Rect) -> Option<NodeId> {
@@ -1134,8 +1284,22 @@ fn contains(area: Rect, x: u16, y: u16) -> bool {
         && y < area.y.saturating_add(area.height)
 }
 
+fn is_ctrl_c(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
 fn transcript_area(app: &App, area: Rect) -> Rect {
     graph::screen_layout(area, app.tree.variables.len()).transcript
+}
+
+fn transcript_visual_rows(text: &str, width: usize) -> usize {
+    let width = width.max(1);
+    text.split('\n')
+        .map(|line| {
+            let chars = line.chars().count().max(1);
+            chars.div_ceil(width)
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -1222,5 +1386,187 @@ mod tests {
         assert!(!view.branches.contains_key(&two));
         // Variables are re-seeded pending for the edited tree.
         assert_eq!(view.variables["keep"].status, VariableStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn sync_live_run_tree_sends_update_and_seeds_new_nodes() {
+        let mut app = app_with_one_node();
+        let (commands, mut command_rx) = mpsc::unbounded_channel();
+        app.run = Some(RunHandle {
+            commands,
+            _task: tokio::spawn(async {}),
+        });
+
+        app.tree.add_child(&NodeId::from("1"));
+        app.sync_live_run_tree();
+
+        let two = NodeId::from("2");
+        assert_eq!(app.status, "live run update queued");
+        assert_eq!(app.status_of(&two), NodeStatus::Pending);
+        match command_rx.try_recv().expect("expected live tree update") {
+            Command::UpdateTree(tree) => {
+                assert_eq!(tree.nodes.len(), 2);
+                assert_eq!(tree.nodes[1].id, two);
+            }
+            command => panic!("expected update tree command, got {command:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_asks_before_quitting_when_work_is_running() {
+        let mut app = app_with_one_node();
+        let id = NodeId::from("1");
+        let (commands, mut command_rx) = mpsc::unbounded_channel();
+        app.run = Some(RunHandle {
+            commands,
+            _task: tokio::spawn(async {}),
+        });
+        app.on_run_event(RunEvent::Started(id));
+
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+
+        assert!(app.quit_confirm_modal);
+        assert!(!app.quit);
+        assert!(app.run.is_some());
+        assert!(command_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn quit_confirmation_can_cancel_or_confirm_running_quit() {
+        let mut app = app_with_one_node();
+        let id = NodeId::from("1");
+        let (commands, mut command_rx) = mpsc::unbounded_channel();
+        app.run = Some(RunHandle {
+            commands,
+            _task: tokio::spawn(async {}),
+        });
+        app.on_run_event(RunEvent::Started(id));
+
+        app.request_quit();
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+
+        assert!(!app.quit_confirm_modal);
+        assert!(!app.quit);
+        assert!(app.run.is_some());
+
+        app.request_quit();
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(!app.quit_confirm_modal);
+        assert!(app.quit);
+        assert!(app.run.is_none());
+        match command_rx.try_recv().expect("expected run quit command") {
+            Command::Quit => {}
+            command => panic!("expected quit command, got {command:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn q_without_running_work_quits_immediately_and_stops_idle_run() {
+        let mut app = app_with_one_node();
+        let (commands, mut command_rx) = mpsc::unbounded_channel();
+        app.run = Some(RunHandle {
+            commands,
+            _task: tokio::spawn(async {}),
+        });
+
+        app.request_quit();
+
+        assert!(!app.quit_confirm_modal);
+        assert!(app.quit);
+        assert!(app.run.is_none());
+        match command_rx
+            .try_recv()
+            .expect("expected idle run quit command")
+        {
+            Command::Quit => {}
+            command => panic!("expected quit command, got {command:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn live_editor_blocks_prompt_edit_for_started_nodes() {
+        let mut app = app_with_one_node();
+        let id = NodeId::from("1");
+        let (commands, _command_rx) = mpsc::unbounded_channel();
+        app.run = Some(RunHandle {
+            commands,
+            _task: tokio::spawn(async {}),
+        });
+        app.on_run_event(RunEvent::Started(id));
+        app.mode = Mode::Editor;
+
+        app.on_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+
+        assert!(matches!(app.editor.mode, EditMode::Normal));
+        assert_eq!(app.status, "live edit: selected node already started");
+    }
+
+    #[tokio::test]
+    async fn live_editor_can_add_pending_child_and_sync_after_commit() {
+        let mut app = app_with_one_node();
+        let id = NodeId::from("1");
+        let (commands, mut command_rx) = mpsc::unbounded_channel();
+        app.run = Some(RunHandle {
+            commands,
+            _task: tokio::spawn(async {}),
+        });
+        app.on_run_event(RunEvent::Started(id));
+        app.mode = Mode::Editor;
+
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.selected.as_ref(), Some(&NodeId::from("2")));
+        assert!(matches!(app.editor.mode, EditMode::Insert));
+        app.editor.buffer = "new work".to_string();
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert_eq!(app.tree.nodes.len(), 2);
+        match command_rx.try_recv().expect("expected live tree update") {
+            Command::UpdateTree(tree) => {
+                assert_eq!(tree.nodes.len(), 2);
+                assert_eq!(tree.get(&NodeId::from("2")).unwrap().prompt, "new work");
+            }
+            command => panic!("expected update tree command, got {command:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn live_editor_blocks_parent_rewire_for_started_nodes() {
+        let mut app = app_with_one_node();
+        let id = NodeId::from("1");
+        let (commands, mut command_rx) = mpsc::unbounded_channel();
+        app.run = Some(RunHandle {
+            commands,
+            _task: tokio::spawn(async {}),
+        });
+        app.on_run_event(RunEvent::Started(id));
+        app.mode = Mode::Editor;
+
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+
+        assert_eq!(app.tree.nodes.len(), 1);
+        assert_eq!(
+            app.status,
+            "live edit: cannot insert a parent before started node 1"
+        );
+        assert!(command_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn transcript_scroll_counts_wrapped_and_multiline_rows() {
+        let mut app = app_with_one_node();
+        app.set_viewport(Rect::new(0, 0, 80, 24));
+        let id = NodeId::from("1");
+        app.push_line(
+            id,
+            "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten".to_string(),
+            LineKind::Assistant,
+        );
+
+        assert!(app.max_transcript_scroll() > 0);
+        app.scroll_transcript(3);
+        assert_eq!(app.transcript_scroll, 3);
     }
 }

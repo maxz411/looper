@@ -22,6 +22,38 @@ pub struct Cli {
     #[arg(long, value_enum, global = true)]
     pub agent: Option<AgentArg>,
 
+    /// Override the model for the selected/default agent backend.
+    #[arg(long, global = true)]
+    pub model: Option<String>,
+
+    /// Override effort for the selected/default backend, when that CLI supports it.
+    #[arg(long, global = true)]
+    pub effort: Option<String>,
+
+    /// Codex model override, passed as `codex exec --model`.
+    #[arg(long = "codex-model", global = true)]
+    pub codex_model: Option<String>,
+
+    /// Codex reasoning effort, passed as `-c model_reasoning_effort=...`.
+    #[arg(long = "codex-effort", global = true)]
+    pub codex_effort: Option<String>,
+
+    /// Cursor Agent model override, passed as `cursor-agent --model`.
+    #[arg(long = "cursor-model", global = true)]
+    pub cursor_model: Option<String>,
+
+    /// Claude Code model override, passed as `claude --model`.
+    #[arg(long = "claude-model", global = true)]
+    pub claude_model: Option<String>,
+
+    /// Claude Code effort override, passed as `claude --effort`.
+    #[arg(long = "claude-effort", global = true)]
+    pub claude_effort: Option<String>,
+
+    /// Claude Code fallback model chain. Accepts comma-separated values or repeats.
+    #[arg(long = "claude-fallback-model", global = true, value_delimiter = ',')]
+    pub claude_fallback_models: Vec<String>,
+
     /// Run without the TUI, streaming plain logs to stdout.
     #[arg(long, global = true)]
     pub headless: bool,

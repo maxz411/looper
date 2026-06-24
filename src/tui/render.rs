@@ -13,16 +13,22 @@ use crate::run::{NodePhase, NodeStatus, VariableEvaluation, VariableStatus};
 use crate::tree::{BlockType, Blocker, Node, Variable};
 
 use super::app::{App, EditMode, Field, LineKind, Mode, PickerItem, PickerKind};
-use super::{graph, review};
 use super::shortcuts;
+use super::{graph, review};
 
 pub fn draw(frame: &mut Frame, app: &App) {
     if app.mode == Mode::Review {
         review::draw(frame, app, frame.area());
+        if app.quit_confirm_modal {
+            draw_quit_confirm_modal(frame, app);
+        }
         return;
     }
     if app.select_mode {
         draw_select(frame, app);
+        if app.quit_confirm_modal {
+            draw_quit_confirm_modal(frame, app);
+        }
         return;
     }
 
@@ -49,6 +55,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     if app.restore_modal {
         draw_restore_modal(frame, app);
+    }
+    if app.quit_confirm_modal {
+        draw_quit_confirm_modal(frame, app);
     }
 }
 
@@ -602,6 +611,14 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
             ]));
         }
     }
+    if app.live_editing() {
+        let value = if app.node_started(&node.id) {
+            "locked: node already started"
+        } else {
+            "editable: node has not started"
+        };
+        metadata.push(kv("live", value));
+    }
 
     let title = field_text(app, node, Field::Title, editing);
     let prompt = field_text(app, node, Field::Prompt, editing);
@@ -962,17 +979,25 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect) {
         .transcript
         .iter()
         .filter(|t| t.node == selected)
-        .map(|t| Line::from(Span::styled(t.text.clone(), kind_style(t.kind))))
+        .flat_map(|t| transcript_lines(&t.text, t.kind))
         .collect();
 
     let height = (inner.height as usize).max(1);
-    let max_scroll = lines.len().saturating_sub(height);
-    let scroll = app.transcript_scroll.min(max_scroll);
-    let start = lines.len().saturating_sub(height.saturating_add(scroll));
-    let visible: Vec<Line> = lines[start..].to_vec();
+    let width = (inner.width as usize).max(1);
+    let max_scroll = app.max_transcript_scroll_for(width, height);
+    let lines_up = app.transcript_scroll.min(max_scroll);
+    let scroll_from_top = max_scroll.saturating_sub(lines_up).min(u16::MAX as usize);
 
-    let paragraph = Paragraph::new(Text::from(visible)).wrap(Wrap { trim: false });
+    let paragraph = Paragraph::new(Text::from(lines))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_from_top as u16, 0));
     frame.render_widget(paragraph, inner);
+}
+
+fn transcript_lines(text: &str, kind: LineKind) -> Vec<Line<'static>> {
+    text.split('\n')
+        .map(|line| Line::from(Span::styled(line.to_string(), kind_style(kind))))
+        .collect()
 }
 
 fn transcript_title(app: &App) -> String {
@@ -1053,9 +1078,10 @@ fn draw_restore_modal(frame: &mut Frame, app: &App) {
         .map(|c| c.summary())
         .unwrap_or_else(|| "none".to_string());
     let text = Text::from(vec![
-        Line::from("The tree run was interrupted."),
+        Line::from("The tree run stopped before finishing."),
         Line::from(""),
         Line::from("Restore the git checkpoint from before the run?"),
+        Line::from("Keeping current files merges completed work back into your branch."),
         Line::from(""),
         Line::from(format!("checkpoint: {checkpoint}")),
         Line::from(""),
@@ -1064,6 +1090,48 @@ fn draw_restore_modal(frame: &mut Frame, app: &App) {
             Span::raw(" restore · "),
             Span::styled("n/Esc", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(" keep current files"),
+        ]),
+    ]);
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, inner);
+}
+
+fn draw_quit_confirm_modal(frame: &mut Frame, app: &App) {
+    let area = centered_rect(54, 24, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+        .title(" quit run? ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let running_nodes = app
+        .run_view
+        .statuses
+        .values()
+        .filter(|status| **status == NodeStatus::Running)
+        .count();
+    let evaluating_variables = app
+        .run_view
+        .variables
+        .values()
+        .filter(|result| result.status == VariableStatus::Evaluating)
+        .count();
+    let text = Text::from(vec![
+        Line::from("A run is still in progress."),
+        Line::from("Quitting will stop in-flight agents."),
+        Line::from(""),
+        Line::from(format!(
+            "running nodes: {running_nodes} · evaluating variables: {evaluating_variables}"
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("q/y/Enter", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" quit · "),
+            Span::styled("n/Esc", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" cancel"),
         ]),
     ]);
     let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });

@@ -48,9 +48,10 @@ const NORMAL_EDITOR_HINTS: &[ShortcutHint] = &[
     ShortcutHint::chord("add", "a*"),
     ShortcutHint::chord("variables", "v*"),
     ShortcutHint::chord("delete", "d*"),
-    ShortcutHint::direct("review", "r"),
-    ShortcutHint::chord("run", "R*"),
+    ShortcutHint::chord("run", "r*"),
+    ShortcutHint::direct("review", "."),
     ShortcutHint::direct("move", "arrows/click"),
+    ShortcutHint::direct("grab", "m"),
     ShortcutHint::direct("edit", "i/Enter"),
     ShortcutHint::direct("save", "s"),
     ShortcutHint::direct("undo", "u"),
@@ -60,6 +61,18 @@ const NORMAL_EDITOR_HINTS: &[ShortcutHint] = &[
     ShortcutHint::direct("unblock", "B"),
     ShortcutHint::direct("engage", "e"),
     ShortcutHint::direct("agent", "g"),
+    ShortcutHint::direct("select", "c"),
+    ShortcutHint::direct("quit", "q"),
+];
+
+const LIVE_EDITOR_HINTS: &[ShortcutHint] = &[
+    ShortcutHint::chord("add", "a*"),
+    ShortcutHint::direct("move", "arrows/click"),
+    ShortcutHint::direct("edit pending", "i/Enter"),
+    ShortcutHint::direct("field", "Tab"),
+    ShortcutHint::direct("runner", "e"),
+    ShortcutHint::direct("save", "s"),
+    ShortcutHint::direct("titles", "t"),
     ShortcutHint::direct("select", "c"),
     ShortcutHint::direct("quit", "q"),
 ];
@@ -82,9 +95,9 @@ const DELETE_HINTS: &[ShortcutHint] = &[
 ];
 
 const RUN_HINTS: &[ShortcutHint] = &[
-    ShortcutHint::direct("plan+run", "Rr"),
-    ShortcutHint::direct("run now", "Rn"),
-    ShortcutHint::direct("run here", "Rh"),
+    ShortcutHint::direct("plan+run", "rr"),
+    ShortcutHint::direct("run now", "rn"),
+    ShortcutHint::direct("run here", "rh"),
     ShortcutHint::direct("cancel", "Esc"),
 ];
 
@@ -129,9 +142,20 @@ const SELECT_HINTS: &[ShortcutHint] = &[
     ShortcutHint::direct("exit", "Esc"),
 ];
 
+const GRAB_HINTS: &[ShortcutHint] = &[
+    ShortcutHint::direct("move node", "arrows/hjkl"),
+    ShortcutHint::direct("release", "m/Esc"),
+    ShortcutHint::direct("undo", "u after release"),
+];
+
 const RESTORE_HINTS: &[ShortcutHint] = &[
     ShortcutHint::direct("restore", "r/y/Enter"),
     ShortcutHint::direct("keep current files", "n/Esc"),
+];
+
+const QUIT_CONFIRM_HINTS: &[ShortcutHint] = &[
+    ShortcutHint::direct("quit", "q/y/Enter"),
+    ShortcutHint::direct("cancel", "n/Esc"),
 ];
 
 const STEER_HINTS: &[ShortcutHint] = &[
@@ -160,6 +184,12 @@ pub fn invalid_chord_message(pending: PendingCommand, attempted_key: &str) -> St
 }
 
 fn footer_bar(app: &App) -> ShortcutFooter {
+    if app.quit_confirm_modal {
+        return ShortcutFooter {
+            title: Some("QUIT?"),
+            hints: QUIT_CONFIRM_HINTS.to_vec(),
+        };
+    }
     if app.restore_modal {
         return ShortcutFooter {
             title: Some("RESTORE"),
@@ -200,6 +230,12 @@ fn editor_footer(app: &App) -> ShortcutFooter {
             hints: hints.to_vec(),
         };
     }
+    if app.editor.grabbed.is_some() {
+        return ShortcutFooter {
+            title: Some("GRAB"),
+            hints: GRAB_HINTS.to_vec(),
+        };
+    }
 
     match app.editor.mode {
         EditMode::Insert => ShortcutFooter {
@@ -210,6 +246,10 @@ fn editor_footer(app: &App) -> ShortcutFooter {
             Some(pending) => ShortcutFooter {
                 title: None,
                 hints: chord_help(pending).hints.to_vec(),
+            },
+            None if app.live_editing() => ShortcutFooter {
+                title: Some("LIVE EDIT"),
+                hints: LIVE_EDITOR_HINTS.to_vec(),
             },
             None => ShortcutFooter {
                 title: None,
@@ -255,7 +295,7 @@ fn chord_help(pending: PendingCommand) -> ChordHelp {
         },
         PendingCommand::Run => ChordHelp {
             name: "run",
-            prefix: "R",
+            prefix: "r",
             hints: RUN_HINTS,
         },
         PendingCommand::Variable => ChordHelp {
@@ -377,14 +417,7 @@ mod tests {
         .unwrap();
         let (run_tx, _run_rx) = mpsc::unbounded_channel();
         let (review_tx, _review_rx) = mpsc::unbounded_channel();
-        App::new(
-            tree,
-            None,
-            AgentKind::Codex,
-            run_tx,
-            review_tx,
-            false,
-        )
+        App::new(tree, None, AgentKind::Codex, run_tx, review_tx, false)
     }
 
     #[test]
@@ -398,13 +431,13 @@ mod tests {
                 ShortcutHint::chord("add", "a*"),
                 ShortcutHint::chord("variables", "v*"),
                 ShortcutHint::chord("delete", "d*"),
-                ShortcutHint::direct("review", "r"),
-                ShortcutHint::chord("run", "R*"),
+                ShortcutHint::chord("run", "r*"),
+                ShortcutHint::direct("review", "."),
             ]
         );
         assert!(
             footer_text(&app, usize::MAX)
-                .starts_with("add: a*  variables: v*  delete: d*  review: r  run: R*")
+                .starts_with("add: a*  variables: v*  delete: d*  run: r*  review: .")
         );
     }
 
@@ -428,10 +461,34 @@ mod tests {
         assert!(footer_text(&app, usize::MAX).contains("children: dc"));
 
         app.editor.pending = Some(PendingCommand::Run);
-        assert!(footer_text(&app, usize::MAX).contains("run here: Rh"));
+        assert!(footer_text(&app, usize::MAX).contains("run here: rh"));
 
         app.editor.pending = Some(PendingCommand::Variable);
         assert!(footer_text(&app, usize::MAX).contains("select: vj/vk"));
+    }
+
+    #[test]
+    fn grabbed_node_shows_grab_footer() {
+        let mut app = app_with_one_node();
+        app.editor.grabbed = Some(crate::tree::NodeId::from("1"));
+
+        let text = footer_text(&app, usize::MAX);
+
+        assert!(text.starts_with("GRAB"));
+        assert!(text.contains("move node: arrows/hjkl"));
+        assert!(text.contains("release: m/Esc"));
+    }
+
+    #[test]
+    fn quit_confirmation_shows_quit_footer() {
+        let mut app = app_with_one_node();
+        app.quit_confirm_modal = true;
+
+        let text = footer_text(&app, usize::MAX);
+
+        assert!(text.starts_with("QUIT?"));
+        assert!(text.contains("quit: q/y/Enter"));
+        assert!(text.contains("cancel: n/Esc"));
     }
 
     #[test]
@@ -472,6 +529,6 @@ mod tests {
             chord_status_message(PendingCommand::Add),
             "add: child: aa/ac · sibling: as · parent: ap · goto: ag · if: ai · switch: aw · cancel: Esc"
         );
-        assert!(invalid_chord_message(PendingCommand::Run, "x").contains("run here: Rh"));
+        assert!(invalid_chord_message(PendingCommand::Run, "x").contains("run here: rh"));
     }
 }

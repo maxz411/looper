@@ -7,7 +7,6 @@
 //! concurrently, but operations touching the shared repo stay safe.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use tokio::sync::Mutex;
@@ -47,7 +46,20 @@ pub enum WorktreeInit {
 impl WorktreeManager {
     /// Build a manager if `cwd` is a clean git repo with at least one commit;
     /// otherwise return a reason so the caller can run nodes directly in `cwd`.
+    #[cfg(test)]
     pub async fn try_new(cwd: &Path) -> Result<WorktreeInit> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        WorktreeManager::try_new_with_run_id(cwd, &format!("{nanos:x}")).await
+    }
+
+    /// Build a manager using an externally chosen run id, so worktree branches
+    /// and persisted run artifacts can be correlated in diagnostics.
+    pub async fn try_new_with_run_id(cwd: &Path, run_id: &str) -> Result<WorktreeInit> {
+        validate_run_id(run_id)?;
+
         let inside = run_async(cwd, &["rev-parse", "--is-inside-work-tree"]).await?;
         if !inside.ok || inside.stdout.trim() != "true" {
             return Ok(WorktreeInit::Unavailable(
@@ -89,17 +101,12 @@ impl WorktreeManager {
             out.stdout.trim().to_string()
         };
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let run_id = format!("{nanos:x}");
         let root = std::env::temp_dir().join(format!("looper-worktrees/{run_id}"));
 
         Ok(WorktreeInit::Ready(WorktreeManager {
             repo,
             root,
-            run_id,
+            run_id: run_id.to_string(),
             base_ref,
             base_branch,
             lock: Mutex::new(()),
@@ -186,6 +193,72 @@ impl WorktreeManager {
         run_async(&self.repo, &["checkout", &self.base_branch]).await?;
         report_merge(&self.repo, branch).await
     }
+
+    /// Commit any dirty worktrees left behind by interrupted or failed nodes.
+    pub async fn commit_dirty_worktrees(&self) -> Result<Vec<(NodeId, String)>> {
+        let _guard = self.lock.lock().await;
+        let mut entries = match tokio::fs::read_dir(&self.root).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+
+        let mut committed = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            if !entry.file_type().await?.is_dir() {
+                continue;
+            }
+            let node = NodeId::from(entry.file_name().to_string_lossy().as_ref());
+            let branch = self.branch_name(&node);
+            let worktree = Worktree {
+                path: entry.path(),
+                branch: branch.clone(),
+            };
+            let message = format!("looper node {node} (partial)");
+            run_async(&worktree.path, &["add", "-A"]).await?;
+            let dirty = !run_async(&worktree.path, &["status", "--porcelain"])
+                .await?
+                .stdout
+                .trim()
+                .is_empty();
+            if dirty {
+                let out = run_async(&worktree.path, &["commit", "-m", &message]).await?;
+                if !out.ok {
+                    continue;
+                }
+            }
+            committed.push((node, branch));
+        }
+        Ok(committed)
+    }
+
+    /// Remove every ephemeral worktree directory for this run.
+    pub async fn remove_run_worktrees(&self) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let mut entries = match tokio::fs::read_dir(&self.root).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            if !entry.file_type().await?.is_dir() {
+                continue;
+            }
+            let path_str = entry.path().to_string_lossy().into_owned();
+            let _ = run_async(&self.repo, &["worktree", "remove", "--force", &path_str]).await;
+        }
+        Ok(())
+    }
+}
+
+fn validate_run_id(run_id: &str) -> Result<()> {
+    if run_id.trim().is_empty() {
+        bail!("looper run id is empty and cannot be used for worktree branches");
+    }
+    if run_id == "." || run_id == ".." || run_id.contains('/') || run_id.contains('\\') {
+        bail!("looper run id `{run_id}` cannot be used for worktree branches");
+    }
+    Ok(())
 }
 
 /// Merge `branch` in `dir`, reporting whether it was clean and which paths
@@ -215,6 +288,7 @@ async fn report_merge(dir: &Path, branch: &str) -> Result<MergeReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

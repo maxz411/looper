@@ -9,9 +9,17 @@ use super::{
     Agent, AgentEvent, AgentOutcome, AgentRequest, Conversation, EventSink, PlanRequest,
     ResponseRequest, SessionId, TodoItem, TokenUsage,
 };
-use crate::tree::SandboxMode;
+use crate::tree::{CodexConfig, SandboxMode};
 
-pub struct CodexAgent;
+pub struct CodexAgent {
+    options: CodexConfig,
+}
+
+impl CodexAgent {
+    pub fn new(options: CodexConfig) -> Self {
+        CodexAgent { options }
+    }
+}
 
 #[async_trait::async_trait]
 impl Agent for CodexAgent {
@@ -32,7 +40,7 @@ impl Agent for CodexAgent {
         let out_str = out_file.to_string_lossy().to_string();
         let cwd_str = req.cwd.to_string_lossy().to_string();
 
-        let mut args = base_args(req.sandbox, &out_str, &cwd_str);
+        let mut args = base_args(req.sandbox, &out_str, &cwd_str, &self.options);
         args.push("--json".to_string());
         match &req.conversation {
             Conversation::New => args.push(req.prompt.clone()),
@@ -84,7 +92,7 @@ impl Agent for CodexAgent {
 
         let out_str = out_file.to_string_lossy().to_string();
         let cwd_str = req.cwd.to_string_lossy().to_string();
-        let mut args = base_args(req.sandbox, &out_str, &cwd_str);
+        let mut args = base_args(req.sandbox, &out_str, &cwd_str, &self.options);
         args.push("--ephemeral".to_string());
         args.push("--output-schema".to_string());
         args.push(schema_file.to_string_lossy().to_string());
@@ -110,7 +118,7 @@ impl Agent for CodexAgent {
         let out_file = temp_path("codex-respond", "txt");
         let out_str = out_file.to_string_lossy().to_string();
         let cwd_str = req.cwd.to_string_lossy().to_string();
-        let mut args = base_args(SandboxMode::ReadOnly, &out_str, &cwd_str);
+        let mut args = base_args(SandboxMode::ReadOnly, &out_str, &cwd_str, &self.options);
         args.push("--ephemeral".to_string());
         args.push(req.prompt.clone());
 
@@ -128,8 +136,13 @@ impl Agent for CodexAgent {
 /// The `codex exec` flags shared by every invocation. Each method appends its own
 /// deltas — `--json`, `--ephemeral`, `--output-schema`, the prompt, or a `resume`
 /// subcommand — which, being options, stay order-independent before the positional.
-fn base_args(sandbox: SandboxMode, out_file: &str, cwd: &str) -> Vec<String> {
-    [
+fn base_args(
+    sandbox: SandboxMode,
+    out_file: &str,
+    cwd: &str,
+    options: &CodexConfig,
+) -> Vec<String> {
+    let mut args: Vec<String> = [
         "exec",
         "-c",
         "approval_policy=never",
@@ -145,7 +158,25 @@ fn base_args(sandbox: SandboxMode, out_file: &str, cwd: &str) -> Vec<String> {
     ]
     .into_iter()
     .map(String::from)
-    .collect()
+    .collect();
+
+    if let Some(model) = &options.model {
+        args.push("--model".to_string());
+        args.push(model.clone());
+    }
+    if let Some(effort) = &options.effort {
+        args.push("-c".to_string());
+        args.push(format!(
+            "model_reasoning_effort=\"{}\"",
+            toml_basic_string(effort)
+        ));
+    }
+
+    args
+}
+
+fn toml_basic_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[derive(Default)]
@@ -357,12 +388,17 @@ fn parse_usage(value: &Value) -> Option<TokenUsage> {
 #[cfg(test)]
 mod tests {
     use super::{base_args, command_failure};
-    use crate::tree::SandboxMode;
+    use crate::tree::{CodexConfig, SandboxMode};
     use serde_json::json;
 
     #[test]
     fn base_args_carry_the_invariant_flags() {
-        let args = base_args(SandboxMode::ReadOnly, "/tmp/out.txt", "/repo");
+        let args = base_args(
+            SandboxMode::ReadOnly,
+            "/tmp/out.txt",
+            "/repo",
+            &CodexConfig::default(),
+        );
         for flag in ["exec", "--sandbox", "read-only", "--skip-git-repo-check"] {
             assert!(
                 args.iter().any(|a| a == flag),
@@ -372,6 +408,24 @@ mod tests {
         // The positional prompt is the caller's responsibility, so the shared base
         // ends at the cwd and never contains a bare prompt.
         assert_eq!(args.last().map(String::as_str), Some("/repo"));
+    }
+
+    #[test]
+    fn base_args_include_codex_model_and_effort() {
+        let args = base_args(
+            SandboxMode::WorkspaceWrite,
+            "/tmp/out.txt",
+            "/repo",
+            &CodexConfig {
+                model: Some("gpt-5.4".to_string()),
+                effort: Some("xhigh".to_string()),
+            },
+        );
+        assert!(args.windows(2).any(|pair| pair == ["--model", "gpt-5.4"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair == ["-c", "model_reasoning_effort=\"xhigh\""] })
+        );
     }
 
     #[test]

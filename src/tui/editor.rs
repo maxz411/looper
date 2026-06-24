@@ -23,16 +23,22 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
 }
 
 fn normal_key(app: &mut App, key: KeyEvent) {
+    if app.live_editing() {
+        live_normal_key(app, key);
+        return;
+    }
+    if app.editor.grabbed.is_some() {
+        grabbed_key(app, key);
+        return;
+    }
     if run_pending_command(app, key) {
         return;
     }
 
     match key.code {
-        KeyCode::Char('q') => {
-            app.quit = true;
-        }
-        KeyCode::Char('r') => review::enter(app),
-        KeyCode::Char('R') => start_run_chord(app),
+        KeyCode::Char('q') => app.request_quit(),
+        KeyCode::Char('.') => review::enter(app),
+        KeyCode::Char('r') => start_run_chord(app),
         KeyCode::Char('s') => app.save(),
         KeyCode::Char('t') => {
             app.show_titles = !app.show_titles;
@@ -48,11 +54,154 @@ fn normal_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('B') => pop_blocker(app),
         KeyCode::Char('d') => start_delete_chord(app),
         KeyCode::Char('c') => app.enter_select_mode(),
+        KeyCode::Char('m') => start_grab(app),
         KeyCode::Char('e') => cycle_engagement(app),
         KeyCode::Char('g') => cycle_agent(app),
         KeyCode::Char('i') | KeyCode::Enter => enter_insert(app),
         KeyCode::Tab => app.editor.field = app.editor.field.toggle(),
         _ => {}
+    }
+}
+
+fn live_normal_key(app: &mut App, key: KeyEvent) {
+    if app.editor.grabbed.take().is_some() {
+        app.set_status("released grab: live edits cannot move running graphs");
+    }
+    if run_live_pending_command(app, key) {
+        return;
+    }
+
+    match key.code {
+        KeyCode::Char('q') => app.request_quit(),
+        KeyCode::Char('e') => {
+            app.mode = super::app::Mode::Runner;
+            app.set_status("runner");
+        }
+        KeyCode::Char('s') => app.save(),
+        KeyCode::Char('t') => {
+            app.show_titles = !app.show_titles;
+        }
+        KeyCode::Char('j') | KeyCode::Down => app.move_selection(Dir::Down),
+        KeyCode::Char('k') | KeyCode::Up => app.move_selection(Dir::Up),
+        KeyCode::Char('h') | KeyCode::Left => app.move_selection(Dir::Left),
+        KeyCode::Char('l') | KeyCode::Right => app.move_selection(Dir::Right),
+        KeyCode::Char('a') => start_add_chord(app),
+        KeyCode::Char('c') => app.enter_select_mode(),
+        KeyCode::Char('i') | KeyCode::Enter => enter_insert(app),
+        KeyCode::Tab => {
+            if app.selected_node_live_editable() {
+                app.editor.field = match app.editor.field {
+                    Field::Prompt | Field::Title => app.editor.field.toggle(),
+                    Field::VariableName | Field::VariablePrompt => Field::Prompt,
+                };
+            } else {
+                app.set_status("live edit: selected node already started");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn run_live_pending_command(app: &mut App, key: KeyEvent) -> bool {
+    let Some(pending) = app.editor.pending else {
+        return false;
+    };
+    if pending != PendingCommand::Add {
+        app.editor.pending = None;
+        app.set_status("live edit: only add and pending-node prompt edits are allowed");
+        return true;
+    }
+    app.editor.pending = None;
+    run_add_chord(app, key);
+    true
+}
+
+fn start_grab(app: &mut App) {
+    let Some(selected) = app.selected.clone() else {
+        app.set_status("select a node to grab");
+        return;
+    };
+    if app.tree.get(&selected).is_none() {
+        app.set_status(format!("cannot grab missing node {selected}"));
+        return;
+    }
+    app.editor.pending = None;
+    app.editor.grabbed = Some(selected.clone());
+    if app.editor.field.is_variable() {
+        app.editor.field = Field::Prompt;
+    }
+    app.set_status(format!("grabbed {selected}: arrows move · m/Esc release"));
+}
+
+fn grabbed_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('m') => release_grab(app),
+        KeyCode::Char('j') | KeyCode::Down => move_grabbed_node(app, Dir::Down),
+        KeyCode::Char('k') | KeyCode::Up => move_grabbed_node(app, Dir::Up),
+        KeyCode::Char('h') | KeyCode::Left => move_grabbed_node(app, Dir::Left),
+        KeyCode::Char('l') | KeyCode::Right => move_grabbed_node(app, Dir::Right),
+        _ => {}
+    }
+}
+
+fn release_grab(app: &mut App) {
+    let released = app.editor.grabbed.take();
+    match released {
+        Some(id) => app.set_status(format!("released {id}")),
+        None => app.set_status("ready"),
+    }
+}
+
+fn move_grabbed_node(app: &mut App, dir: Dir) {
+    let Some(grabbed) = app.editor.grabbed.clone() else {
+        return;
+    };
+    if app.tree.get(&grabbed).is_none() {
+        app.editor.grabbed = None;
+        app.set_status(format!("released missing node {grabbed}"));
+        return;
+    }
+
+    let mut edited = app.tree.clone();
+    let result = match dir {
+        Dir::Up => Ok(edited.move_node_up(&grabbed)),
+        Dir::Down => Ok(edited.move_node_down(&grabbed)),
+        Dir::Left => edited.move_node_left(&grabbed),
+        Dir::Right => edited.move_node_right(&grabbed),
+    };
+
+    match result {
+        Ok(true) => {
+            app.record_undo();
+            app.tree = edited;
+            app.selected = Some(grabbed.clone());
+            app.follow = false;
+            app.editor.field = Field::Prompt;
+            prune_runtime_state(app);
+            app.scroll_to_selected();
+            app.set_status(format!(
+                "grabbed {grabbed}: moved {} · arrows move · m/Esc release",
+                dir_label(dir)
+            ));
+        }
+        Ok(false) => {
+            app.set_status(format!("grabbed {grabbed}: cannot move {}", dir_label(dir)));
+        }
+        Err(error) => {
+            app.set_status(format!(
+                "grabbed {grabbed}: cannot move {}: {error}",
+                dir_label(dir)
+            ));
+        }
+    }
+}
+
+fn dir_label(dir: Dir) -> &'static str {
+    match dir {
+        Dir::Up => "up",
+        Dir::Down => "down",
+        Dir::Left => "left",
+        Dir::Right => "right",
     }
 }
 
@@ -276,12 +425,19 @@ fn add_child(app: &mut App) {
 }
 
 fn add_parent(app: &mut App) {
-    app.record_undo();
     let Some(selected) = app.selected.clone() else {
+        app.record_undo();
         let id = add_root(app);
         select_and_insert(app, id);
         return;
     };
+    if app.live_editing() && app.node_started(&selected) {
+        app.set_status(format!(
+            "live edit: cannot insert a parent before started node {selected}"
+        ));
+        return;
+    }
+    app.record_undo();
     if let Some(new_id) = app.tree.add_parent(&selected) {
         select_and_insert(app, new_id);
     }
@@ -309,6 +465,7 @@ fn add_goto(app: &mut App) {
     app.selected = Some(new_id.clone());
     app.editor.field = Field::Title;
     app.editor.mode = EditMode::Normal;
+    app.sync_live_run_tree();
     app.set_status(format!("added goto node {new_id} -> {target}"));
 }
 
@@ -470,6 +627,15 @@ fn pop_blocker(app: &mut App) {
 // --- field editing ---------------------------------------------------------
 
 fn enter_insert(app: &mut App) {
+    if app.live_editing() {
+        if app.editor.field.is_variable() {
+            app.editor.field = Field::Prompt;
+        }
+        if !app.selected_node_live_editable() {
+            app.set_status("live edit: selected node already started");
+            return;
+        }
+    }
     if load_editor_buffer(app) {
         app.editor.mode = EditMode::Insert;
     }
@@ -508,6 +674,7 @@ fn load_editor_buffer(app: &mut App) -> bool {
 fn commit_insert(app: &mut App) {
     if save_editor_buffer(app) {
         app.editor.mode = EditMode::Normal;
+        app.sync_live_run_tree();
     }
 }
 
@@ -516,6 +683,9 @@ fn switch_insert_field(app: &mut App) {
         return;
     }
     app.editor.field = app.editor.field.toggle();
+    if app.live_editing() && app.editor.field.is_variable() {
+        app.editor.field = Field::Prompt;
+    }
     if !load_editor_buffer(app) {
         app.editor.mode = EditMode::Normal;
     }
@@ -529,6 +699,10 @@ fn save_editor_buffer(app: &mut App) -> bool {
     let buffer = app.editor.buffer.clone();
     match app.editor.field {
         Field::Prompt => {
+            if app.live_editing() && !app.selected_node_live_editable() {
+                app.set_status("live edit: selected node already started");
+                return false;
+            }
             let Some(node) = app.selected_node() else {
                 return true;
             };
@@ -541,6 +715,10 @@ fn save_editor_buffer(app: &mut App) -> bool {
             }
         }
         Field::Title => {
+            if app.live_editing() && !app.selected_node_live_editable() {
+                app.set_status("live edit: selected node already started");
+                return false;
+            }
             let Some(node) = app.selected_node() else {
                 return true;
             };
@@ -553,6 +731,10 @@ fn save_editor_buffer(app: &mut App) -> bool {
             }
         }
         Field::VariableName => {
+            if app.live_editing() {
+                app.set_status("live edit: variables cannot change while work is running");
+                return false;
+            }
             let Some(variable) = app.selected_variable() else {
                 return true;
             };
@@ -569,6 +751,10 @@ fn save_editor_buffer(app: &mut App) -> bool {
             app.reset_variable_evaluations();
         }
         Field::VariablePrompt => {
+            if app.live_editing() {
+                app.set_status("live edit: variables cannot change while work is running");
+                return false;
+            }
             let Some(variable) = app.selected_variable() else {
                 return true;
             };
@@ -1236,6 +1422,10 @@ mod add_chord_tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
     }
 
+    fn code_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
     #[test]
     fn a_starts_add_chord_without_mutating_tree() {
         let mut app = app_with_root();
@@ -1249,10 +1439,10 @@ mod add_chord_tests {
     }
 
     #[tokio::test]
-    async fn r_enters_review_without_mutating_tree() {
+    async fn dot_enters_review_without_mutating_tree() {
         let mut app = app_with_root();
 
-        on_key(&mut app, key('r'));
+        on_key(&mut app, key('.'));
 
         assert_eq!(app.tree.nodes.len(), 1);
         assert_eq!(app.selected, Some(NodeId::from("1")));
@@ -1262,10 +1452,10 @@ mod add_chord_tests {
     }
 
     #[test]
-    fn capital_r_starts_run_chord_without_mutating_tree() {
+    fn r_starts_run_chord_without_mutating_tree() {
         let mut app = app_with_root();
 
-        on_key(&mut app, key('R'));
+        on_key(&mut app, key('r'));
 
         assert_eq!(app.tree.nodes.len(), 1);
         assert_eq!(app.selected, Some(NodeId::from("1")));
@@ -1282,6 +1472,25 @@ mod add_chord_tests {
         assert!(app.tree.variables.is_empty());
         assert!(matches!(app.editor.pending, Some(PendingCommand::Variable)));
         assert!(matches!(app.editor.mode, EditMode::Normal));
+    }
+
+    #[test]
+    fn m_grabs_selected_node_and_arrows_move_it() {
+        let mut app = app_with_root();
+        app.tree.add_root();
+        app.selected = Some(NodeId::from("1"));
+
+        on_key(&mut app, key('m'));
+        on_key(&mut app, code_key(KeyCode::Down));
+
+        assert_eq!(app.editor.grabbed, Some(NodeId::from("1")));
+        assert_eq!(app.selected, Some(NodeId::from("1")));
+        assert_eq!(app.tree.nodes[0].id, NodeId::from("2"));
+        assert_eq!(app.tree.nodes[1].id, NodeId::from("1"));
+
+        on_key(&mut app, key('m'));
+
+        assert_eq!(app.editor.grabbed, None);
     }
 
     #[test]
