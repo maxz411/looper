@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +18,7 @@ impl ReviewScope {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReviewFileStatus {
     Added,
     Modified,
@@ -64,7 +65,43 @@ pub struct ReviewFile {
     pub status: ReviewFileStatus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReviewFileId {
+    path: PathBuf,
+    old_path: Option<PathBuf>,
+    status: ReviewFileStatus,
+}
+
+impl ReviewFileId {
+    pub fn new(path: PathBuf, old_path: Option<PathBuf>, status: ReviewFileStatus) -> Self {
+        ReviewFileId {
+            path,
+            old_path,
+            status,
+        }
+    }
+
+    pub fn display_path(&self) -> String {
+        match &self.old_path {
+            Some(old_path) if old_path != &self.path => {
+                format!("{} -> {}", old_path.display(), self.path.display())
+            }
+            _ => self.path.display().to_string(),
+        }
+    }
+}
+
+impl fmt::Display for ReviewFileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.status.short(), self.display_path())
+    }
+}
+
 impl ReviewFile {
+    pub fn id(&self) -> ReviewFileId {
+        ReviewFileId::new(self.path.clone(), self.old_path.clone(), self.status)
+    }
+
     pub fn display_path(&self) -> String {
         match &self.old_path {
             Some(old_path) if old_path != &self.path => {

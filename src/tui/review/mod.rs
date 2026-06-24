@@ -14,7 +14,8 @@ use crate::review::chat::{
     ReviewChatMessage, ReviewChatPrompt, ReviewChatRole, build_review_prompt,
 };
 use crate::review::diff::{DiffRowKind, FileDiff, FileDiffKind, SideBySideRow};
-use crate::review::files::{ReviewFile, ReviewScope};
+use crate::review::files::{ReviewFile, ReviewFileId, ReviewScope};
+use crate::review::quick_access::{QuickAccessError, QuickAccessSlot, QuickAccessSlots};
 use crate::review::search::{ReviewSearchResult, RgMatch};
 use crate::tree::{AgentKind, SandboxMode};
 
@@ -47,6 +48,11 @@ pub enum SearchMode {
     Idle,
     Input,
     Results,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewPendingCommand {
+    Pin,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +107,8 @@ pub struct ReviewState {
     pub search: SearchState,
     pub quick_search: Option<QuickSearchState>,
     pub next_quick_search_request: u64,
+    pub quick_access: QuickAccessSlots,
+    pub pending: Option<ReviewPendingCommand>,
     pub chat: ReviewChatState,
 }
 
@@ -117,6 +125,8 @@ impl ReviewState {
             search: SearchState::default(),
             quick_search: None,
             next_quick_search_request: 0,
+            quick_access: QuickAccessSlots::default(),
+            pending: None,
             chat: ReviewChatState::new(default_agent),
         }
     }
@@ -181,6 +191,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
         search_results_key(app, key);
         return;
     }
+    if app.review.pending.is_some() {
+        pending_review_key(app, key);
+        return;
+    }
 
     match key.code {
         KeyCode::Esc | KeyCode::Char('e') => {
@@ -189,6 +203,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('u') => reload_files(app),
         KeyCode::Char(' ') => start_quick_search(app, true),
+        KeyCode::Char('p') => start_pin_command(app),
+        KeyCode::Char(c) if QuickAccessSlot::from_digit(c).is_some() => {
+            if let Some(slot) = QuickAccessSlot::from_digit(c) {
+                jump_quick_access(app, slot);
+            }
+        }
         KeyCode::Char('/') | KeyCode::Char('s') => start_search(app),
         KeyCode::Enter => start_chat_input(app),
         KeyCode::Char('g') => cycle_chat_agent(app),
@@ -373,6 +393,7 @@ fn reload_files(app: &mut App) {
     app.review.diffs.clear();
     app.review.search = SearchState::default();
     app.review.quick_search = None;
+    app.review.pending = None;
     app.review.diff_scroll = 0;
     app.review.diff_x_scroll = 0;
     let cwd = app.tree.cwd.clone();
@@ -429,9 +450,154 @@ fn select_relative_file(app: &mut App, delta: isize) {
     let current = app.review.selected as isize;
     let next = (current + delta).clamp(0, count.saturating_sub(1) as isize) as usize;
     if next != app.review.selected {
-        app.review.selected = next;
-        app.review.diff_scroll = 0;
-        ensure_selected_diff(app);
+        select_file_index(app, next);
+    }
+}
+
+fn select_file_index(app: &mut App, index: usize) {
+    app.review.selected = index;
+    app.review.diff_scroll = 0;
+    app.review.diff_x_scroll = 0;
+    ensure_selected_diff(app);
+}
+
+fn start_pin_command(app: &mut App) {
+    app.review.pending = Some(ReviewPendingCommand::Pin);
+    app.set_status("pin quick access: press p1..p9 or Esc");
+}
+
+fn pending_review_key(app: &mut App, key: KeyEvent) {
+    match app.review.pending {
+        Some(ReviewPendingCommand::Pin) => pin_pending_key(app, key),
+        None => {}
+    }
+}
+
+fn pin_pending_key(app: &mut App, key: KeyEvent) {
+    app.review.pending = None;
+    match key.code {
+        KeyCode::Esc => app.set_status("pin quick access canceled"),
+        KeyCode::Char(ch) => match QuickAccessSlot::from_digit(ch) {
+            Some(slot) => pin_quick_access(app, slot),
+            None => invalid_pin_chord(app, key.code),
+        },
+        _ => invalid_pin_chord(app, key.code),
+    }
+}
+
+fn pin_quick_access(app: &mut App, slot: QuickAccessSlot) {
+    let Some(file_id) = selected_file(app).map(|file| file.id()) else {
+        let error = QuickAccessError::NoSelectedFile {
+            slot,
+            scope: app.review.scope,
+        };
+        log_quick_access_failure(app, "pin", &error.to_string());
+        app.set_status(error.to_string());
+        return;
+    };
+
+    app.review.quick_access.pin(slot, file_id.clone());
+    app.set_status(format!("quick access slot {slot}: pinned {file_id}"));
+}
+
+fn jump_quick_access(app: &mut App, slot: QuickAccessSlot) {
+    let file_id = match ready_files(app) {
+        Some(files) => match app.review.quick_access.resolve(slot, files) {
+            Ok(file_id) => file_id,
+            Err(error) => {
+                log_quick_access_failure(app, "jump", &error.to_string());
+                app.set_status(error.to_string());
+                return;
+            }
+        },
+        None => {
+            let detail = quick_access_files_unready_status(app, slot);
+            log_quick_access_failure(app, "jump", &detail);
+            app.set_status(detail);
+            return;
+        }
+    };
+
+    match select_file_by_id(app, &file_id) {
+        Ok(()) => app.set_status(format!("quick access slot {slot}: selected {file_id}")),
+        Err(error) => {
+            let detail = format!(
+                "quick access slot {slot} resolved {file_id} but selection failed: {error}"
+            );
+            log_quick_access_failure(app, "jump", &detail);
+            app.set_status(detail);
+        }
+    }
+}
+
+fn invalid_pin_chord(app: &mut App, code: KeyCode) {
+    let detail = format!(
+        "invalid pin chord p{}; use p1..p9 or Esc",
+        key_code_label(&code)
+    );
+    log_quick_access_failure(app, "pin chord", &detail);
+    app.set_status(detail);
+}
+
+fn quick_access_files_unready_status(app: &App, slot: QuickAccessSlot) -> String {
+    match &app.review.files {
+        LoadState::Idle => format!("quick access slot {slot} blocked: review files are not loaded"),
+        LoadState::Loading => {
+            format!("quick access slot {slot} blocked: review files are still loading")
+        }
+        LoadState::Failed(error) => {
+            format!("quick access slot {slot} blocked: review file load failed: {error}")
+        }
+        LoadState::Ready(_) => {
+            format!("quick access slot {slot} blocked: review files are unavailable")
+        }
+    }
+}
+
+fn log_quick_access_failure(app: &App, action: &str, detail: &str) {
+    eprintln!(
+        "review quick access {action} failed: {detail}; scope={}; selected_file={}; file_count={}",
+        app.review.scope.label(),
+        selected_file_id_for_log(app),
+        file_count(app)
+    );
+}
+
+fn selected_file_id_for_log(app: &App) -> String {
+    selected_file(app)
+        .map(|file| file.id().to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn key_code_label(code: &KeyCode) -> String {
+    match code {
+        KeyCode::Char(ch) => ch.to_string(),
+        KeyCode::Esc => "Esc".to_string(),
+        KeyCode::Enter => "Enter".to_string(),
+        KeyCode::Backspace => "Backspace".to_string(),
+        KeyCode::Tab => "Tab".to_string(),
+        KeyCode::BackTab => "BackTab".to_string(),
+        KeyCode::Left => "Left".to_string(),
+        KeyCode::Right => "Right".to_string(),
+        KeyCode::Up => "Up".to_string(),
+        KeyCode::Down => "Down".to_string(),
+        KeyCode::Home => "Home".to_string(),
+        KeyCode::End => "End".to_string(),
+        KeyCode::PageUp => "PageUp".to_string(),
+        KeyCode::PageDown => "PageDown".to_string(),
+        KeyCode::Delete => "Delete".to_string(),
+        KeyCode::Insert => "Insert".to_string(),
+        KeyCode::F(number) => format!("F{number}"),
+        KeyCode::Null => "Null".to_string(),
+        KeyCode::CapsLock => "CapsLock".to_string(),
+        KeyCode::ScrollLock => "ScrollLock".to_string(),
+        KeyCode::NumLock => "NumLock".to_string(),
+        KeyCode::PrintScreen => "PrintScreen".to_string(),
+        KeyCode::Pause => "Pause".to_string(),
+        KeyCode::Menu => "Menu".to_string(),
+        KeyCode::KeypadBegin => "KeypadBegin".to_string(),
+        KeyCode::Media(media) => format!("{media:?}"),
+        KeyCode::Modifier(modifier) => format!("{modifier:?}"),
     }
 }
 
@@ -558,12 +724,12 @@ fn accept_quick_search(app: &mut App, source: &str) {
         .map(QuickSearchState::accept)
         .unwrap_or(QuickSearchAccept::EmptyQuery);
     match outcome {
-        QuickSearchAccept::Select(path) => match select_file_path(app, &path) {
+        QuickSearchAccept::Select(file_id) => match select_file_by_id(app, &file_id) {
             Ok(()) => {
                 app.review.quick_search = None;
                 app.set_status(format!(
                     "quick search {source}: selected {}",
-                    path.display()
+                    file_id.display_path()
                 ));
             }
             Err(error) => app.set_status(format!("quick search {source} failed: {error}")),
@@ -707,18 +873,26 @@ fn select_search_result(app: &mut App) {
 
 fn select_file_path(app: &mut App, path: &Path) -> Result<(), String> {
     let files = ready_files(app).ok_or_else(|| "file list is not ready".to_string())?;
-    let index = files
+    let file_id = files
         .iter()
-        .position(|file| file.path == path)
+        .find(|file| file.path == path)
+        .map(ReviewFile::id)
         .ok_or_else(|| {
             format!(
                 "result {} is not in the current review file list",
                 path.display()
             )
         })?;
-    app.review.selected = index;
-    app.review.diff_scroll = 0;
-    ensure_selected_diff(app);
+    select_file_by_id(app, &file_id)
+}
+
+fn select_file_by_id(app: &mut App, file_id: &ReviewFileId) -> Result<(), String> {
+    let files = ready_files(app).ok_or_else(|| "file list is not ready".to_string())?;
+    let index = files
+        .iter()
+        .position(|file| file.id() == *file_id)
+        .ok_or_else(|| format!("file {file_id} is not in the current review file list"))?;
+    select_file_index(app, index);
     Ok(())
 }
 
@@ -942,6 +1116,7 @@ fn draw_file_list(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|(offset, file)| {
                     let index = start + offset;
                     let selected = index == app.review.selected;
+                    let badge = slot_badge_for_file(app, file);
                     let style = if selected {
                         Style::default()
                             .fg(Color::Cyan)
@@ -958,6 +1133,7 @@ fn draw_file_list(frame: &mut Frame, app: &App, area: Rect) {
                             format!("{} ", file.status.short()),
                             status_style(file.status),
                         ),
+                        slot_badge_span(badge),
                         Span::styled(file.display_path(), style),
                     ]))
                 })
@@ -1130,8 +1306,17 @@ fn draw_diff(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_side_by_side(frame: &mut Frame, app: &App, area: Rect, rows: &[SideBySideRow]) {
     let panes =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
-    let old_block = Block::default().borders(Borders::ALL).title(" old ");
-    let new_block = Block::default().borders(Borders::ALL).title(" new ");
+    let badge = selected_file(app)
+        .as_ref()
+        .and_then(|file| slot_badge_for_file(app, file))
+        .map(|slot| format!(" [{slot}]"))
+        .unwrap_or_default();
+    let old_block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" old{badge} "));
+    let new_block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" new{badge} "));
     let old_inner = old_block.inner(panes[0]);
     let new_inner = new_block.inner(panes[1]);
     frame.render_widget(old_block, panes[0]);
@@ -1286,13 +1471,26 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         "SEARCH  type query  Enter:rg  Esc:cancel"
     } else if app.review.search.mode == SearchMode::Results {
         "SEARCH RESULTS  j/k:result  Enter:open  /:new search  Esc:close"
+    } else if app.review.pending == Some(ReviewPendingCommand::Pin) {
+        "PIN  assign:p1..p9  Esc:cancel"
     } else {
-        "hold Space:quick search  j/k:files  PgUp/PgDn:diff  h/l:wide  / or s:search  Enter:chat  g:agent  u:refresh  e/Esc:edit"
+        "hold Space:quick search  p*:pin  1..9:jump  j/k:files  PgUp/PgDn:diff  h/l:wide  / or s:search  Enter:chat  g:agent  u:refresh  e/Esc:edit"
     };
     frame.render_widget(
         Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
         area,
     );
+}
+
+fn slot_badge_for_file(app: &App, file: &ReviewFile) -> Option<QuickAccessSlot> {
+    app.review.quick_access.slot_for(&file.id())
+}
+
+fn slot_badge_span(slot: Option<QuickAccessSlot>) -> Span<'static> {
+    match slot {
+        Some(slot) => Span::styled(format!("[{slot}] "), Style::default().fg(Color::Magenta)),
+        None => Span::raw(""),
+    }
 }
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
@@ -1419,7 +1617,9 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::review::files::ReviewFileStatus;
     use crate::tree::{AgentKind, Tree};
+    use std::path::PathBuf;
 
     #[test]
     fn clip_text_applies_horizontal_scroll() {
@@ -1472,6 +1672,94 @@ mod tests {
         assert_eq!(app.review.chat.input.as_deref(), Some(" "));
     }
 
+    #[test]
+    fn pin_chord_assigns_selected_file_to_slot() {
+        let mut app = app_in_review();
+        let files = vec![review_file("src/first.rs"), review_file("src/second.rs")];
+        let first_id = files[0].id();
+        app.review.files = LoadState::Ready(files);
+
+        on_key(&mut app, key(KeyCode::Char('p'), KeyEventKind::Press));
+        on_key(&mut app, key(KeyCode::Char('1'), KeyEventKind::Press));
+
+        assert_eq!(app.review.pending, None);
+        assert_eq!(
+            app.review.quick_access.slot_for(&first_id),
+            QuickAccessSlot::from_digit('1')
+        );
+        assert_eq!(app.status, "quick access slot 1: pinned M src/first.rs");
+    }
+
+    #[test]
+    fn bare_digit_jumps_to_pinned_slot() {
+        let mut app = app_in_review();
+        let files = vec![review_file("src/first.rs"), review_file("src/second.rs")];
+        let first_id = files[0].id();
+        app.review.files = LoadState::Ready(files);
+        app.review.selected = 1;
+        app.review
+            .diffs
+            .insert(PathBuf::from("src/first.rs"), LoadState::Loading);
+        app.review
+            .quick_access
+            .pin(QuickAccessSlot::from_digit('1').unwrap(), first_id);
+
+        on_key(&mut app, key(KeyCode::Char('1'), KeyEventKind::Press));
+
+        assert_eq!(app.review.selected, 0);
+        assert_eq!(app.status, "quick access slot 1: selected M src/first.rs");
+    }
+
+    #[test]
+    fn bare_digit_reports_empty_slot() {
+        let mut app = app_in_review();
+        app.review.files = LoadState::Ready(vec![review_file("src/first.rs")]);
+
+        on_key(&mut app, key(KeyCode::Char('1'), KeyEventKind::Press));
+
+        assert_eq!(app.status, "quick access slot 1 is empty");
+    }
+
+    #[test]
+    fn invalid_pin_chord_clears_pending() {
+        let mut app = app_in_review();
+
+        on_key(&mut app, key(KeyCode::Char('p'), KeyEventKind::Press));
+        on_key(&mut app, key(KeyCode::Char('x'), KeyEventKind::Press));
+
+        assert_eq!(app.review.pending, None);
+        assert_eq!(app.status, "invalid pin chord px; use p1..p9 or Esc");
+    }
+
+    #[test]
+    fn digit_inside_chat_input_is_text_not_jump() {
+        let mut app = app_in_review();
+        app.review.files = LoadState::Ready(vec![review_file("src/first.rs")]);
+        app.review.chat.input = Some(String::new());
+
+        on_key(&mut app, key(KeyCode::Char('1'), KeyEventKind::Press));
+
+        assert_eq!(app.review.chat.input.as_deref(), Some("1"));
+        assert_eq!(app.review.selected, 0);
+    }
+
+    #[test]
+    fn digit_inside_quick_search_is_query_text_not_jump() {
+        let mut app = app_in_review();
+        app.review.files = LoadState::Loading;
+
+        on_key(&mut app, key(KeyCode::Char(' '), KeyEventKind::Press));
+        on_key(&mut app, key(KeyCode::Char('1'), KeyEventKind::Press));
+
+        assert_eq!(
+            app.review
+                .quick_search
+                .as_ref()
+                .map(|search| search.query.as_str()),
+            Some("1")
+        );
+    }
+
     fn app_in_review() -> App {
         let (run_tx, _run_rx) = mpsc::unbounded_channel();
         let (review_tx, _review_rx) = mpsc::unbounded_channel();
@@ -1486,6 +1774,14 @@ mod tests {
         app.mode = Mode::Review;
         app.review.files = LoadState::Ready(Vec::new());
         app
+    }
+
+    fn review_file(path: &str) -> ReviewFile {
+        ReviewFile {
+            path: PathBuf::from(path),
+            old_path: None,
+            status: ReviewFileStatus::Modified,
+        }
     }
 
     fn key(code: KeyCode, kind: KeyEventKind) -> KeyEvent {

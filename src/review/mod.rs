@@ -4,4 +4,5 @@
 pub mod chat;
 pub mod diff;
 pub mod files;
+pub mod quick_access;
 pub mod search;

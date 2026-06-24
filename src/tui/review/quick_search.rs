@@ -1,5 +1,4 @@
-use std::path::PathBuf;
-
+use crate::review::files::ReviewFileId;
 use crate::review::search::ReviewSearchResult;
 
 use super::LoadState;
@@ -15,7 +14,7 @@ pub struct QuickSearchState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickSearchAccept {
-    Select(PathBuf),
+    Select(ReviewFileId),
     EmptyQuery,
     NoResults,
     Pending,
@@ -88,7 +87,7 @@ impl QuickSearchState {
         match &self.results {
             LoadState::Ready(results) => results
                 .get(self.selected)
-                .map(|result| QuickSearchAccept::Select(result.path.clone()))
+                .map(|result| QuickSearchAccept::Select(result.file_id.clone()))
                 .unwrap_or(QuickSearchAccept::NoResults),
             LoadState::Failed(error) => QuickSearchAccept::Failed(error.clone()),
             LoadState::Loading => QuickSearchAccept::Pending,
@@ -99,10 +98,19 @@ impl QuickSearchState {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::review::files::{ReviewFile, ReviewFileStatus};
 
     fn result(path: &str) -> ReviewSearchResult {
+        let file = ReviewFile {
+            path: PathBuf::from(path),
+            old_path: None,
+            status: ReviewFileStatus::Modified,
+        };
         ReviewSearchResult {
+            file_id: file.id(),
             path: PathBuf::from(path),
             line_number: Some(1),
             column: Some(1),
@@ -146,7 +154,14 @@ mod tests {
 
         assert_eq!(
             state.accept(),
-            QuickSearchAccept::Select(PathBuf::from("b.rs"))
+            QuickSearchAccept::Select(
+                ReviewFile {
+                    path: PathBuf::from("b.rs"),
+                    old_path: None,
+                    status: ReviewFileStatus::Modified,
+                }
+                .id()
+            )
         );
     }
 

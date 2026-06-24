@@ -5,7 +5,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use crate::review::files::ReviewFile;
+use crate::review::files::{ReviewFile, ReviewFileId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgMatch {
@@ -17,6 +17,7 @@ pub struct RgMatch {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewSearchResult {
+    pub file_id: ReviewFileId,
     pub path: PathBuf,
     pub line_number: Option<u64>,
     pub column: Option<u64>,
@@ -93,7 +94,7 @@ fn rank_review_matches(
     let order = files
         .iter()
         .enumerate()
-        .map(|(index, file)| (file.path.clone(), index))
+        .map(|(index, file)| (file.path.clone(), (file.id(), index)))
         .collect::<HashMap<_, _>>();
     let mut seen = HashSet::new();
     let mut results = Vec::new();
@@ -102,8 +103,11 @@ fn rank_review_matches(
         if !seen.insert(item.path.clone()) {
             continue;
         }
-        let score = order.get(&item.path).copied().unwrap_or(usize::MAX);
+        let Some((file_id, score)) = order.get(&item.path).cloned() else {
+            continue;
+        };
         results.push(ReviewSearchResult {
+            file_id,
             path: item.path.clone(),
             line_number: Some(item.line_number),
             column: item.column,
@@ -122,6 +126,7 @@ fn rank_review_matches(
             if display.contains(query) {
                 seen.insert(file.path.clone());
                 results.push(ReviewSearchResult {
+                    file_id: file.id(),
                     path: file.path.clone(),
                     line_number: None,
                     column: None,
@@ -250,6 +255,7 @@ mod tests {
             results,
             vec![
                 ReviewSearchResult {
+                    file_id: files[0].id(),
                     path: PathBuf::from("src/first.rs"),
                     line_number: Some(3),
                     column: Some(7),
@@ -257,6 +263,7 @@ mod tests {
                     score: 0,
                 },
                 ReviewSearchResult {
+                    file_id: files[1].id(),
                     path: PathBuf::from("deleted_target.rs"),
                     line_number: None,
                     column: None,
