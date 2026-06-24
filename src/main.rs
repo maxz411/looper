@@ -6,6 +6,7 @@ mod cli;
 mod engagement;
 mod git;
 mod planner;
+mod review;
 mod run;
 mod tree;
 mod tui;

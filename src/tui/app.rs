@@ -19,12 +19,13 @@ use crate::run::{
 };
 use crate::tree::{AgentKind, BlockType, Blocker, Node, NodeId, Tree};
 
-use super::{editor, graph};
+use super::{editor, graph, review};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Editor,
     Runner,
+    Review,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,6 +224,8 @@ pub struct App {
     pub transcript: Vec<Transcript>,
     pub transcript_scroll: usize,
     pub run_tx: UnboundedSender<RunEvent>,
+    pub review: review::ReviewState,
+    pub review_tx: review::ReviewEventSink,
     pub checkpoint: Option<Checkpoint>,
     pub restore_modal: bool,
     /// When set, the runner is capturing a steering message for `selected`.
@@ -250,6 +253,7 @@ impl App {
         path: Option<PathBuf>,
         default_agent: AgentKind,
         run_tx: UnboundedSender<RunEvent>,
+        review_tx: review::ReviewEventSink,
         start_in_runner: bool,
     ) -> App {
         let selected = tree.nodes.first().map(|n| n.id.clone());
@@ -272,6 +276,8 @@ impl App {
             transcript: Vec::new(),
             transcript_scroll: 0,
             run_tx,
+            review: review::ReviewState::new(default_agent),
+            review_tx,
             checkpoint: None,
             restore_modal: false,
             steer: None,
@@ -394,6 +400,7 @@ impl App {
         match self.mode {
             Mode::Editor => editor::on_key(self, key),
             Mode::Runner => self.runner_key(key),
+            Mode::Review => review::on_key(self, key),
         }
     }
 
@@ -403,6 +410,8 @@ impl App {
             buffer.push_str(text.trim_end_matches(['\n', '\r']));
         } else if self.mode == Mode::Editor && self.editor.mode == EditMode::Insert {
             editor::paste(self, &text);
+        } else if self.mode == Mode::Review {
+            review::on_paste(self, text);
         }
     }
 
@@ -511,6 +520,9 @@ impl App {
 
     pub fn on_mouse(&mut self, mouse: MouseEvent, area: Rect) {
         if self.select_mode {
+            return;
+        }
+        if self.mode == Mode::Review {
             return;
         }
         let wheel = match mouse.kind {
@@ -1132,7 +1144,8 @@ mod tests {
         )
         .unwrap();
         let (run_tx, _run_rx) = mpsc::unbounded_channel();
-        App::new(tree, None, AgentKind::Codex, run_tx, false)
+        let (review_tx, _review_rx) = mpsc::unbounded_channel();
+        App::new(tree, None, AgentKind::Codex, run_tx, review_tx, false)
     }
 
     #[test]

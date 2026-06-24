@@ -13,9 +13,13 @@ use crate::run::{NodePhase, NodeStatus, VariableEvaluation, VariableStatus};
 use crate::tree::{BlockType, Blocker, Node, Variable};
 
 use super::app::{App, EditMode, Field, LineKind, Mode, PendingCommand, PickerItem, PickerKind};
-use super::graph;
+use super::{graph, review};
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    if app.mode == Mode::Review {
+        review::draw(frame, app, frame.area());
+        return;
+    }
     if app.select_mode {
         draw_select(frame, app);
         return;
@@ -30,6 +34,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             draw_detail(frame, app, areas.runner_detail);
             draw_transcript(frame, app, areas.transcript);
         }
+        Mode::Review => unreachable!("review mode is rendered by review::draw"),
     }
     draw_variables(frame, app, areas.variables);
     match &app.steer {
@@ -1035,15 +1040,16 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                 } else if app.editor.pending == Some(PendingCommand::Delete) {
                     "DELETE  dd:node  da:all  dc:children  Esc:cancel".to_string()
                 } else if app.editor.pending == Some(PendingCommand::Run) {
-                    "RUN  rr:plan+run  rn:run-now  rh:run-here  Esc:cancel".to_string()
+                    "RUN  Rr:plan+run  Rn:run-now  Rh:run-here  Esc:cancel".to_string()
                 } else if app.editor.pending == Some(PendingCommand::Variable) {
                     "VAR  va:add  vd:delete  vt:type  vn:name  vp:prompt  vj/vk:select  Esc:cancel"
                         .to_string()
                 } else {
-                    "a:add v:variables u:undo d:delete arrows/click:move b:block e:engage g:agent i:edit c:select s:save r:run q:quit".to_string()
+                    "a:add v:variables u:undo d:delete r:review R*:run arrows/click:move b:block e:engage g:agent i:edit c:select s:save q:quit".to_string()
                 }
             }
         },
+        Mode::Review => unreachable!("review mode has its own footer"),
     };
     let footer = Paragraph::new(hint).style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, area);
@@ -1053,6 +1059,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let mode = match app.mode {
         Mode::Editor => "EDITOR",
         Mode::Runner => "RUNNER",
+        Mode::Review => "REVIEW",
     };
     let selected = app
         .selected

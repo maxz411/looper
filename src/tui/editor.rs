@@ -8,6 +8,7 @@ use crate::tree::{BlockType, Blocker, Node, NodeId, is_variable_name};
 use super::app::{
     App, Dir, EditMode, EditorState, Field, PendingCommand, Picker, PickerItem, PickerKind,
 };
+use super::review;
 
 pub fn on_key(app: &mut App, key: KeyEvent) {
     if app.editor.picker.is_some() {
@@ -29,7 +30,8 @@ fn normal_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('q') => {
             app.quit = true;
         }
-        KeyCode::Char('r') => start_run_chord(app),
+        KeyCode::Char('r') => review::enter(app),
+        KeyCode::Char('R') => start_run_chord(app),
         KeyCode::Char('s') => app.save(),
         KeyCode::Char('t') => {
             app.show_titles = !app.show_titles;
@@ -110,7 +112,7 @@ fn run_delete_chord(app: &mut App, key: KeyEvent) {
 
 fn start_run_chord(app: &mut App) {
     app.editor.pending = Some(PendingCommand::Run);
-    app.set_status("run: rr plan+run · rn run now · rh run here · Esc cancel");
+    app.set_status("run: Rr plan+run · Rn run now · Rh run here · Esc cancel");
 }
 
 fn run_run_chord(app: &mut App, key: KeyEvent) {
@@ -120,7 +122,7 @@ fn run_run_chord(app: &mut App, key: KeyEvent) {
         KeyCode::Char('h') => app.start_run_here(),
         KeyCode::Esc => app.set_status("run canceled"),
         code => app.set_status(format!(
-            "invalid run chord r{}; use rr plan+run, rn run now, rh run here",
+            "invalid run chord R{}; use Rr plan+run, Rn run now, Rh run here",
             key_label(&code)
         )),
     }
@@ -1223,12 +1225,14 @@ fn prune_runtime_state(app: &mut App) {
 mod add_chord_tests {
     use super::*;
     use crate::tree::{AgentKind, BlockType, Tree, VariableType};
+    use crate::tui::app::Mode;
 
     fn app_with_root() -> App {
         let mut tree = Tree::default();
         tree.add_root();
         let (run_tx, _run_rx) = tokio::sync::mpsc::unbounded_channel();
-        App::new(tree, None, AgentKind::Codex, run_tx, false)
+        let (review_tx, _review_rx) = tokio::sync::mpsc::unbounded_channel();
+        App::new(tree, None, AgentKind::Codex, run_tx, review_tx, false)
     }
 
     fn key(c: char) -> KeyEvent {
@@ -1247,11 +1251,24 @@ mod add_chord_tests {
         assert!(matches!(app.editor.mode, EditMode::Normal));
     }
 
-    #[test]
-    fn r_starts_run_chord_without_mutating_tree() {
+    #[tokio::test]
+    async fn r_enters_review_without_mutating_tree() {
         let mut app = app_with_root();
 
         on_key(&mut app, key('r'));
+
+        assert_eq!(app.tree.nodes.len(), 1);
+        assert_eq!(app.selected, Some(NodeId::from("1")));
+        assert!(matches!(app.mode, Mode::Review));
+        assert!(app.editor.pending.is_none());
+        assert!(matches!(app.editor.mode, EditMode::Normal));
+    }
+
+    #[test]
+    fn capital_r_starts_run_chord_without_mutating_tree() {
+        let mut app = app_with_root();
+
+        on_key(&mut app, key('R'));
 
         assert_eq!(app.tree.nodes.len(), 1);
         assert_eq!(app.selected, Some(NodeId::from("1")));
@@ -1462,7 +1479,8 @@ mod tests {
             prompt: prompt.to_string(),
             ..Node::new(NodeId::from("1"), Vec::new())
         });
-        App::new(tree, None, AgentKind::Codex, run_tx, false)
+        let (review_tx, _review_rx) = mpsc::unbounded_channel();
+        App::new(tree, None, AgentKind::Codex, run_tx, review_tx, false)
     }
 
     fn key(code: KeyCode) -> KeyEvent {

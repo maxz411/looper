@@ -5,6 +5,7 @@ mod app;
 mod editor;
 mod graph;
 mod render;
+mod review;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -55,7 +56,15 @@ pub async fn run(
     });
 
     let (run_tx, mut run_rx) = mpsc::unbounded_channel::<RunEvent>();
-    let mut app = App::new(tree, path, default_agent, run_tx, start_in_runner);
+    let (review_tx, mut review_rx) = mpsc::unbounded_channel::<review::ReviewEvent>();
+    let mut app = App::new(
+        tree,
+        path,
+        default_agent,
+        run_tx,
+        review_tx,
+        start_in_runner,
+    );
     // A brisk tick keeps spinners and elapsed timers animating smoothly.
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
 
@@ -97,6 +106,7 @@ pub async fn run(
                 None => app.quit = true,
             },
             Some(event) = run_rx.recv() => app.on_run_event(event),
+            Some(event) = review_rx.recv() => review::on_event(&mut app, event),
             _ = ticker.tick() => app.tick(),
         }
 

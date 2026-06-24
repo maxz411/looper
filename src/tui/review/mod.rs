@@ -1,0 +1,1114 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Widget, Wrap};
+use tokio::sync::mpsc;
+
+use crate::agent::{self, AgentEvent, AgentOutcome, Conversation, SessionId};
+use crate::review::chat::{
+    ReviewChatMessage, ReviewChatPrompt, ReviewChatRole, build_review_prompt,
+};
+use crate::review::diff::{DiffRowKind, FileDiff, FileDiffKind, SideBySideRow};
+use crate::review::files::{ReviewFile, ReviewScope};
+use crate::review::search::RgMatch;
+use crate::tree::{AgentKind, SandboxMode};
+
+use super::app::{App, Mode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewLayout {
+    SideBySide,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadState<T> {
+    Idle,
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+impl<T> Default for LoadState<T> {
+    fn default() -> Self {
+        LoadState::Idle
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    Idle,
+    Input,
+    Results,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchState {
+    pub mode: SearchMode,
+    pub query: String,
+    pub results: LoadState<Vec<RgMatch>>,
+    pub selected: usize,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        SearchState {
+            mode: SearchMode::Idle,
+            query: String::new(),
+            results: LoadState::Idle,
+            selected: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewChatState {
+    pub agent: AgentKind,
+    pub input: Option<String>,
+    pub messages: Vec<ReviewChatMessage>,
+    pub session: Option<SessionId>,
+    pub running: bool,
+}
+
+impl ReviewChatState {
+    fn new(agent: AgentKind) -> Self {
+        ReviewChatState {
+            agent,
+            input: None,
+            messages: Vec::new(),
+            session: None,
+            running: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewState {
+    pub scope: ReviewScope,
+    pub layout: ReviewLayout,
+    pub files: LoadState<Vec<ReviewFile>>,
+    pub selected: usize,
+    pub diffs: HashMap<PathBuf, LoadState<FileDiff>>,
+    pub diff_scroll: usize,
+    pub diff_x_scroll: usize,
+    pub search: SearchState,
+    pub chat: ReviewChatState,
+}
+
+impl ReviewState {
+    pub fn new(default_agent: AgentKind) -> Self {
+        ReviewState {
+            scope: ReviewScope::HeadToWorkingTree,
+            layout: ReviewLayout::SideBySide,
+            files: LoadState::Idle,
+            selected: 0,
+            diffs: HashMap::new(),
+            diff_scroll: 0,
+            diff_x_scroll: 0,
+            search: SearchState::default(),
+            chat: ReviewChatState::new(default_agent),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ReviewEvent {
+    FilesLoaded(Result<Vec<ReviewFile>, String>),
+    DiffLoaded {
+        path: PathBuf,
+        result: Result<FileDiff, String>,
+    },
+    SearchLoaded {
+        query: String,
+        result: Result<Vec<RgMatch>, String>,
+    },
+    ChatAgent(AgentEvent),
+    ChatFinished(Result<ReviewChatFinished, String>),
+}
+
+#[derive(Debug)]
+pub struct ReviewChatFinished {
+    pub session_id: Option<SessionId>,
+    pub final_message: String,
+    pub failed: bool,
+}
+
+pub type ReviewEventSink = mpsc::UnboundedSender<ReviewEvent>;
+
+pub fn enter(app: &mut App) {
+    app.mode = Mode::Review;
+    app.editor.pending = None;
+    if matches!(app.review.files, LoadState::Idle | LoadState::Failed(_)) {
+        reload_files(app);
+    } else {
+        ensure_selected_diff(app);
+    }
+}
+
+pub fn on_key(app: &mut App, key: KeyEvent) {
+    if app.review.chat.input.is_some() {
+        chat_input_key(app, key);
+        return;
+    }
+    if app.review.search.mode == SearchMode::Input {
+        search_input_key(app, key);
+        return;
+    }
+    if app.review.search.mode == SearchMode::Results {
+        search_results_key(app, key);
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('e') => {
+            app.mode = Mode::Editor;
+            app.set_status("ready");
+        }
+        KeyCode::Char('u') => reload_files(app),
+        KeyCode::Char('/') | KeyCode::Char('s') => start_search(app),
+        KeyCode::Enter => start_chat_input(app),
+        KeyCode::Char('g') => cycle_chat_agent(app),
+        KeyCode::Char('j') | KeyCode::Down => select_relative_file(app, 1),
+        KeyCode::Char('k') | KeyCode::Up => select_relative_file(app, -1),
+        KeyCode::PageDown => scroll_diff(app, 12),
+        KeyCode::PageUp => scroll_diff(app, -12),
+        KeyCode::Home => app.review.diff_scroll = 0,
+        KeyCode::End => app.review.diff_scroll = max_diff_scroll(app),
+        KeyCode::Char('h') | KeyCode::Left => {
+            app.review.diff_x_scroll = app.review.diff_x_scroll.saturating_sub(4);
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            app.review.diff_x_scroll = app.review.diff_x_scroll.saturating_add(4);
+        }
+        _ => {}
+    }
+}
+
+pub fn on_paste(app: &mut App, text: String) {
+    if let Some(input) = &mut app.review.chat.input {
+        input.push_str(text.trim_end_matches(['\n', '\r']));
+    } else if app.review.search.mode == SearchMode::Input {
+        app.review
+            .search
+            .query
+            .push_str(text.trim_end_matches(['\n', '\r']));
+    }
+}
+
+pub fn on_event(app: &mut App, event: ReviewEvent) {
+    match event {
+        ReviewEvent::FilesLoaded(result) => match result {
+            Ok(files) => {
+                app.review.files = LoadState::Ready(files);
+                app.review.selected = 0;
+                app.review.diff_scroll = 0;
+                let count = file_count(app);
+                if count == 0 {
+                    app.set_status(format!(
+                        "review: no changed files in {}",
+                        app.review.scope.label()
+                    ));
+                } else {
+                    app.set_status(format!(
+                        "review: loaded {count} changed file{}",
+                        plural(count)
+                    ));
+                    ensure_selected_diff(app);
+                }
+            }
+            Err(error) => {
+                app.review.files = LoadState::Failed(error.clone());
+                app.set_status(format!("review files failed: {error}"));
+            }
+        },
+        ReviewEvent::DiffLoaded { path, result } => match result {
+            Ok(diff) => {
+                app.review.diffs.insert(path, LoadState::Ready(diff));
+            }
+            Err(error) => {
+                app.review
+                    .diffs
+                    .insert(path.clone(), LoadState::Failed(error.clone()));
+                app.set_status(format!("diff failed for {}: {error}", path.display()));
+            }
+        },
+        ReviewEvent::SearchLoaded { query, result } => {
+            if app.review.search.query != query {
+                return;
+            }
+            match result {
+                Ok(results) => {
+                    let count = results.len();
+                    app.review.search.results = LoadState::Ready(results);
+                    app.review.search.selected = 0;
+                    app.set_status(format!(
+                        "rg `{query}` found {count} match{} in review files",
+                        plural(count)
+                    ));
+                }
+                Err(error) => {
+                    app.review.search.results = LoadState::Failed(error.clone());
+                    app.set_status(format!("rg `{query}` failed: {error}"));
+                }
+            }
+        }
+        ReviewEvent::ChatAgent(event) => on_agent_event(app, event),
+        ReviewEvent::ChatFinished(result) => {
+            app.review.chat.running = false;
+            match result {
+                Ok(done) => {
+                    if let Some(session_id) = done.session_id {
+                        app.review.chat.session = Some(session_id);
+                    }
+                    push_final_message_if_new(app, done.final_message);
+                    if done.failed {
+                        app.review.chat.messages.push(ReviewChatMessage {
+                            role: ReviewChatRole::System,
+                            text: "agent finished with failure status".to_string(),
+                        });
+                        app.set_status("review chat failed; see chat panel");
+                    } else {
+                        app.set_status("review chat ready");
+                    }
+                }
+                Err(error) => {
+                    app.review.chat.messages.push(ReviewChatMessage {
+                        role: ReviewChatRole::System,
+                        text: error.clone(),
+                    });
+                    app.set_status(format!("review chat failed: {error}"));
+                }
+            }
+        }
+    }
+}
+
+pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
+    let sections = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(area);
+    let body = Layout::horizontal([Constraint::Percentage(72), Constraint::Percentage(28)])
+        .split(sections[0]);
+
+    draw_main_panel(frame, app, body[0]);
+    draw_chat_panel(frame, app, body[1]);
+    draw_footer(frame, app, sections[1]);
+    draw_status(frame, app, sections[2]);
+}
+
+fn reload_files(app: &mut App) {
+    app.review.files = LoadState::Loading;
+    app.review.selected = 0;
+    app.review.diffs.clear();
+    app.review.search = SearchState::default();
+    app.review.diff_scroll = 0;
+    app.review.diff_x_scroll = 0;
+    let cwd = app.tree.cwd.clone();
+    let scope = app.review.scope;
+    let tx = app.review_tx.clone();
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            crate::review::files::load_changed_files(&cwd, scope)
+        })
+        .await
+        .map_err(|error| format!("review file loader panicked: {error}"))
+        .and_then(|result| result.map_err(|error| format!("{error:#}")));
+        let _ = tx.send(ReviewEvent::FilesLoaded(result));
+    });
+    app.set_status(format!(
+        "loading review files from {}",
+        app.tree.cwd.display()
+    ));
+}
+
+fn ensure_selected_diff(app: &mut App) {
+    let Some(file) = selected_file(app) else {
+        return;
+    };
+    let path = file.path.clone();
+    if matches!(
+        app.review.diffs.get(&path),
+        Some(LoadState::Ready(_)) | Some(LoadState::Loading)
+    ) {
+        return;
+    }
+    app.review.diffs.insert(path.clone(), LoadState::Loading);
+
+    let cwd = app.tree.cwd.clone();
+    let scope = app.review.scope;
+    let tx = app.review_tx.clone();
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            crate::review::diff::load_file_diff(&cwd, scope, &file)
+        })
+        .await
+        .map_err(|error| format!("diff loader panicked for {}: {error}", path.display()))
+        .and_then(|result| result.map_err(|error| format!("{error:#}")));
+        let _ = tx.send(ReviewEvent::DiffLoaded { path, result });
+    });
+}
+
+fn select_relative_file(app: &mut App, delta: isize) {
+    let count = file_count(app);
+    if count == 0 {
+        app.set_status("review: no changed files");
+        return;
+    }
+    let current = app.review.selected as isize;
+    let next = (current + delta).clamp(0, count.saturating_sub(1) as isize) as usize;
+    if next != app.review.selected {
+        app.review.selected = next;
+        app.review.diff_scroll = 0;
+        ensure_selected_diff(app);
+    }
+}
+
+fn scroll_diff(app: &mut App, delta: isize) {
+    if delta >= 0 {
+        app.review.diff_scroll = app.review.diff_scroll.saturating_add(delta as usize);
+    } else {
+        app.review.diff_scroll = app.review.diff_scroll.saturating_sub(delta.unsigned_abs());
+    }
+    app.review.diff_scroll = app.review.diff_scroll.min(max_diff_scroll(app));
+}
+
+fn start_search(app: &mut App) {
+    app.review.search.mode = SearchMode::Input;
+    app.review.search.query.clear();
+    app.review.search.results = LoadState::Idle;
+    app.review.search.selected = 0;
+    app.set_status("review search: type an rg query");
+}
+
+fn search_input_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc => {
+            app.review.search = SearchState::default();
+            app.set_status("review search canceled");
+        }
+        KeyCode::Enter => submit_search(app),
+        KeyCode::Backspace => {
+            app.review.search.query.pop();
+        }
+        KeyCode::Char(c) if plain_text_key(key) => app.review.search.query.push(c),
+        _ => {}
+    }
+}
+
+fn submit_search(app: &mut App) {
+    let query = app.review.search.query.trim().to_string();
+    if query.is_empty() {
+        app.set_status("review search failed: query is empty");
+        return;
+    }
+    let files = match &app.review.files {
+        LoadState::Ready(files) => files.clone(),
+        LoadState::Loading => {
+            app.set_status("review search blocked: files are still loading");
+            return;
+        }
+        LoadState::Failed(error) => {
+            app.set_status(format!("review search blocked: file load failed: {error}"));
+            return;
+        }
+        LoadState::Idle => {
+            app.set_status("review search blocked: files are not loaded");
+            return;
+        }
+    };
+
+    app.review.search.mode = SearchMode::Results;
+    app.review.search.results = LoadState::Loading;
+    app.review.search.selected = 0;
+    let cwd = app.tree.cwd.clone();
+    let tx = app.review_tx.clone();
+    let query_for_task = query.clone();
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            crate::review::search::search_files(&cwd, &query_for_task, &files)
+        })
+        .await
+        .map_err(|error| format!("rg task panicked: {error}"))
+        .and_then(|result| result.map_err(|error| format!("{error:#}")));
+        let _ = tx.send(ReviewEvent::SearchLoaded { query, result });
+    });
+    app.set_status("running rg --json for review files");
+}
+
+fn search_results_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc => {
+            app.review.search = SearchState::default();
+            app.set_status("review search closed");
+        }
+        KeyCode::Enter => select_search_result(app),
+        KeyCode::Char('j') | KeyCode::Down => move_search_result(app, 1),
+        KeyCode::Char('k') | KeyCode::Up => move_search_result(app, -1),
+        KeyCode::Char('/') | KeyCode::Char('s') => start_search(app),
+        _ => {}
+    }
+}
+
+fn move_search_result(app: &mut App, delta: isize) {
+    let count = match &app.review.search.results {
+        LoadState::Ready(results) => results.len(),
+        _ => 0,
+    };
+    if count == 0 {
+        return;
+    }
+    let current = app.review.search.selected as isize;
+    app.review.search.selected =
+        (current + delta).clamp(0, count.saturating_sub(1) as isize) as usize;
+}
+
+fn select_search_result(app: &mut App) {
+    let Some(path) = current_search_result(app).map(|result| result.path.clone()) else {
+        app.set_status("review search has no result to select");
+        return;
+    };
+    let Some(files) = ready_files(app) else {
+        app.set_status("review search cannot select: file list is not ready");
+        return;
+    };
+    let Some(index) = files.iter().position(|file| file.path == path) else {
+        app.set_status(format!(
+            "rg result {} is not in the current review file list",
+            path.display()
+        ));
+        return;
+    };
+    app.review.selected = index;
+    app.review.diff_scroll = 0;
+    app.review.search.mode = SearchMode::Idle;
+    ensure_selected_diff(app);
+    app.set_status(format!("selected {}", path.display()));
+}
+
+fn start_chat_input(app: &mut App) {
+    if app.review.chat.running {
+        app.set_status("review chat is already waiting for the agent");
+        return;
+    }
+    app.review.chat.input = Some(String::new());
+    app.set_status(format!(
+        "review chat: composing message for {}",
+        app.review.chat.agent.label()
+    ));
+}
+
+fn chat_input_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc => {
+            app.review.chat.input = None;
+            app.set_status("review chat canceled");
+        }
+        KeyCode::Enter => submit_chat(app),
+        KeyCode::Backspace => {
+            if let Some(input) = &mut app.review.chat.input {
+                input.pop();
+            }
+        }
+        KeyCode::Char(c) if plain_text_key(key) => {
+            if let Some(input) = &mut app.review.chat.input {
+                input.push(c);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn submit_chat(app: &mut App) {
+    let Some(input) = app.review.chat.input.take() else {
+        return;
+    };
+    let user_message = input.trim().to_string();
+    if user_message.is_empty() {
+        app.set_status("review chat canceled: empty message");
+        return;
+    }
+
+    let kind = app.review.chat.agent;
+    let agent = agent::build_agent(kind);
+    let supports_resume = agent.supports_resume();
+    let conversation = match (supports_resume, app.review.chat.session.clone()) {
+        (true, Some(session)) => Conversation::Resume(session),
+        _ => Conversation::New,
+    };
+    let include_history = !matches!(conversation, Conversation::Resume(_));
+    let selected = selected_file(app);
+    let prompt = build_review_prompt(ReviewChatPrompt {
+        scope: app.review.scope,
+        selected_file: selected.as_ref(),
+        recent_messages: &app.review.chat.messages,
+        user_message: &user_message,
+        include_history,
+    });
+
+    app.review.chat.messages.push(ReviewChatMessage {
+        role: ReviewChatRole::User,
+        text: user_message,
+    });
+    app.review.chat.running = true;
+
+    let cwd = app.tree.cwd.clone();
+    let tx = app.review_tx.clone();
+    tokio::spawn(async move {
+        let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let forward_tx = tx.clone();
+        let forward = tokio::spawn(async move {
+            while let Some(event) = agent_rx.recv().await {
+                let _ = forward_tx.send(ReviewEvent::ChatAgent(event));
+            }
+        });
+
+        let result = agent
+            .engage(
+                crate::agent::AgentRequest {
+                    cwd,
+                    sandbox: SandboxMode::ReadOnly,
+                    conversation,
+                    prompt,
+                },
+                agent_tx,
+            )
+            .await
+            .map(chat_finished)
+            .map_err(|error| format!("{error:#}"));
+        let _ = forward.await;
+        let _ = tx.send(ReviewEvent::ChatFinished(result));
+    });
+    app.set_status(format!("review chat sent to {}", kind.label()));
+}
+
+fn chat_finished(outcome: AgentOutcome) -> ReviewChatFinished {
+    ReviewChatFinished {
+        session_id: outcome.session_id,
+        final_message: outcome.final_message,
+        failed: outcome.failed,
+    }
+}
+
+fn cycle_chat_agent(app: &mut App) {
+    if app.review.chat.running {
+        app.set_status("cannot switch agent while review chat is running");
+        return;
+    }
+    app.review.chat.agent = app.review.chat.agent.next();
+    app.review.chat.session = None;
+    app.set_status(format!(
+        "review chat agent: {} (new conversation)",
+        app.review.chat.agent.label()
+    ));
+}
+
+fn on_agent_event(app: &mut App, event: AgentEvent) {
+    match event {
+        AgentEvent::SessionStarted(session) => {
+            app.review.chat.session = Some(session.clone());
+            app.review.chat.messages.push(ReviewChatMessage {
+                role: ReviewChatRole::System,
+                text: format!("session {session}"),
+            });
+        }
+        AgentEvent::Assistant(text) => app.review.chat.messages.push(ReviewChatMessage {
+            role: ReviewChatRole::Assistant,
+            text,
+        }),
+        AgentEvent::Activity(text) => app.review.chat.messages.push(ReviewChatMessage {
+            role: ReviewChatRole::System,
+            text: format!("activity: {text}"),
+        }),
+        AgentEvent::Todos(items) => {
+            let done = items.iter().filter(|item| item.completed).count();
+            app.review.chat.messages.push(ReviewChatMessage {
+                role: ReviewChatRole::System,
+                text: format!("plan: {done}/{} done", items.len()),
+            });
+        }
+        AgentEvent::SystemMsg(text) | AgentEvent::Error(text) => {
+            app.review.chat.messages.push(ReviewChatMessage {
+                role: ReviewChatRole::System,
+                text,
+            });
+        }
+    }
+}
+
+fn push_final_message_if_new(app: &mut App, final_message: String) {
+    let final_message = final_message.trim();
+    if final_message.is_empty() {
+        return;
+    }
+    let already_seen = app.review.chat.messages.last().is_some_and(|message| {
+        message.role == ReviewChatRole::Assistant && message.text.trim() == final_message
+    });
+    if !already_seen {
+        app.review.chat.messages.push(ReviewChatMessage {
+            role: ReviewChatRole::Assistant,
+            text: final_message.to_string(),
+        });
+    }
+}
+
+fn draw_main_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let title = match app.review.layout {
+        ReviewLayout::SideBySide => {
+            format!(" review | {} | side-by-side ", app.review.scope.label())
+        }
+    };
+    let block = Block::default().borders(Borders::ALL).title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let file_nav_height = if app.review.search.mode == SearchMode::Idle {
+        5
+    } else {
+        8
+    }
+    .min(inner.height.saturating_sub(1).max(1));
+    let sections =
+        Layout::vertical([Constraint::Length(file_nav_height), Constraint::Min(1)]).split(inner);
+
+    draw_file_or_search(frame, app, sections[0]);
+    draw_diff(frame, app, sections[1]);
+}
+
+fn draw_file_or_search(frame: &mut Frame, app: &App, area: Rect) {
+    if app.review.search.mode != SearchMode::Idle {
+        draw_search(frame, app, area);
+    } else {
+        draw_file_list(frame, app, area);
+    }
+}
+
+fn draw_file_list(frame: &mut Frame, app: &App, area: Rect) {
+    let block = Block::default().borders(Borders::ALL).title(" files ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    match &app.review.files {
+        LoadState::Idle => draw_dim(frame, inner, "review files are not loaded"),
+        LoadState::Loading => draw_dim(frame, inner, "loading changed files..."),
+        LoadState::Failed(error) => draw_error(frame, inner, error),
+        LoadState::Ready(files) if files.is_empty() => draw_dim(frame, inner, "no changed files"),
+        LoadState::Ready(files) => {
+            let height = inner.height as usize;
+            let start = app.review.selected.saturating_sub(height / 2);
+            let end = (start + height).min(files.len());
+            let items = files[start..end]
+                .iter()
+                .enumerate()
+                .map(|(offset, file)| {
+                    let index = start + offset;
+                    let selected = index == app.review.selected;
+                    let style = if selected {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!("{:>2} ", index + 1),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            format!("{} ", file.status.short()),
+                            status_style(file.status),
+                        ),
+                        Span::styled(file.display_path(), style),
+                    ]))
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(List::new(items), inner);
+        }
+    }
+}
+
+fn draw_search(frame: &mut Frame, app: &App, area: Rect) {
+    let title = match app.review.search.mode {
+        SearchMode::Input => format!(" rg query: {} ", app.review.search.query),
+        SearchMode::Results | SearchMode::Idle => {
+            format!(" rg results: {} ", app.review.search.query)
+        }
+    };
+    let block = Block::default().borders(Borders::ALL).title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    match &app.review.search.results {
+        LoadState::Idle if app.review.search.mode == SearchMode::Input => {
+            let cursor = Span::styled(" ", Style::default().bg(Color::Cyan));
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(app.review.search.query.clone()),
+                    cursor,
+                ])),
+                inner,
+            );
+        }
+        LoadState::Idle => draw_dim(frame, inner, "type a query and press Enter"),
+        LoadState::Loading => draw_dim(frame, inner, "running rg --json..."),
+        LoadState::Failed(error) => draw_error(frame, inner, error),
+        LoadState::Ready(results) if results.is_empty() => draw_dim(frame, inner, "no matches"),
+        LoadState::Ready(results) => {
+            let height = inner.height as usize;
+            let start = app.review.search.selected.saturating_sub(height / 2);
+            let end = (start + height).min(results.len());
+            let items = results[start..end]
+                .iter()
+                .enumerate()
+                .map(|(offset, result)| {
+                    let index = start + offset;
+                    let selected = index == app.review.search.selected;
+                    let style = if selected {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                    };
+                    let column = result.column.map(|c| format!(":{c}")).unwrap_or_default();
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!(
+                                "{}:{}{} ",
+                                result.path.display(),
+                                result.line_number,
+                                column
+                            ),
+                            style,
+                        ),
+                        Span::raw(result.preview.clone()),
+                    ]))
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(List::new(items), inner);
+        }
+    }
+}
+
+fn draw_diff(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(file) = selected_file(app) else {
+        draw_dim(frame, area, "select a changed file");
+        return;
+    };
+    let state = app.review.diffs.get(&file.path).unwrap_or(&LoadState::Idle);
+    match state {
+        LoadState::Idle => draw_dim(frame, area, "diff is not loaded"),
+        LoadState::Loading => draw_dim(frame, area, "loading diff..."),
+        LoadState::Failed(error) => draw_error(frame, area, error),
+        LoadState::Ready(diff) => match &diff.kind {
+            FileDiffKind::Binary { message } => draw_error(frame, area, message),
+            FileDiffKind::Text { rows, notice } if rows.is_empty() => {
+                draw_dim(frame, area, notice.as_deref().unwrap_or("no textual diff"));
+            }
+            FileDiffKind::Text { rows, .. } => draw_side_by_side(frame, app, area, rows),
+        },
+    }
+}
+
+fn draw_side_by_side(frame: &mut Frame, app: &App, area: Rect, rows: &[SideBySideRow]) {
+    let panes =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
+    let old_block = Block::default().borders(Borders::ALL).title(" old ");
+    let new_block = Block::default().borders(Borders::ALL).title(" new ");
+    let old_inner = old_block.inner(panes[0]);
+    let new_inner = new_block.inner(panes[1]);
+    frame.render_widget(old_block, panes[0]);
+    frame.render_widget(new_block, panes[1]);
+
+    let visible = rows
+        .iter()
+        .skip(app.review.diff_scroll)
+        .take(old_inner.height.max(new_inner.height) as usize)
+        .collect::<Vec<_>>();
+    let old_lines = visible
+        .iter()
+        .map(|row| {
+            diff_line(
+                row.old_line,
+                &row.old_text,
+                row.kind,
+                true,
+                old_inner.width,
+                app.review.diff_x_scroll,
+            )
+        })
+        .collect::<Vec<_>>();
+    let new_lines = visible
+        .iter()
+        .map(|row| {
+            diff_line(
+                row.new_line,
+                &row.new_text,
+                row.kind,
+                false,
+                new_inner.width,
+                app.review.diff_x_scroll,
+            )
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(Text::from(old_lines)), old_inner);
+    frame.render_widget(Paragraph::new(Text::from(new_lines)), new_inner);
+}
+
+fn diff_line(
+    line_number: Option<u32>,
+    text: &str,
+    kind: DiffRowKind,
+    old_side: bool,
+    width: u16,
+    x_scroll: usize,
+) -> Line<'static> {
+    let number = line_number
+        .map(|line| format!("{line:>4}"))
+        .unwrap_or_else(|| "    ".to_string());
+    let style = match (kind, old_side) {
+        (DiffRowKind::Added, false) => Style::default().fg(Color::Green),
+        (DiffRowKind::Added, true) => Style::default().fg(Color::DarkGray),
+        (DiffRowKind::Removed, true) => Style::default().fg(Color::Red),
+        (DiffRowKind::Removed, false) => Style::default().fg(Color::DarkGray),
+        (DiffRowKind::Modified, true) => Style::default().fg(Color::Yellow),
+        (DiffRowKind::Modified, false) => Style::default().fg(Color::Green),
+        (DiffRowKind::Context, _) => Style::default(),
+    };
+    let text_width = width.saturating_sub(7) as usize;
+    let clipped = clip_text(text, text_width, x_scroll);
+    Line::from(vec![
+        Span::styled(number, Style::default().fg(Color::DarkGray)),
+        Span::styled(" | ", Style::default().fg(Color::DarkGray)),
+        Span::styled(clipped, style),
+    ])
+}
+
+fn draw_chat_panel(frame: &mut Frame, app: &App, area: Rect) {
+    let running = if app.review.chat.running {
+        " | running"
+    } else {
+        ""
+    };
+    let block = Block::default().borders(Borders::ALL).title(format!(
+        " ai chat | {} | read-only{} ",
+        app.review.chat.agent.label(),
+        running
+    ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let input_height = 3.min(inner.height);
+    let sections =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(input_height)]).split(inner);
+    draw_chat_messages(frame, app, sections[0]);
+    draw_chat_input(frame, app, sections[1]);
+}
+
+fn draw_chat_messages(frame: &mut Frame, app: &App, area: Rect) {
+    if app.review.chat.messages.is_empty() {
+        draw_dim(frame, area, "no review chat yet");
+        return;
+    }
+    let mut lines = Vec::new();
+    for message in &app.review.chat.messages {
+        let style = match message.role {
+            ReviewChatRole::User => Style::default().fg(Color::Cyan),
+            ReviewChatRole::Assistant => Style::default(),
+            ReviewChatRole::System => Style::default().fg(Color::DarkGray),
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{}: {}", chat_role_label(message.role), message.text),
+            style,
+        )));
+    }
+    let height = area.height as usize;
+    let start = lines.len().saturating_sub(height);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines[start..].to_vec())).wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_chat_input(frame: &mut Frame, app: &App, area: Rect) {
+    let active = app.review.chat.input.is_some();
+    let border_style = if active {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .title(" message ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let line = match &app.review.chat.input {
+        Some(input) => Line::from(vec![
+            Span::raw("> "),
+            Span::raw(input.clone()),
+            Span::styled(" ", Style::default().bg(Color::Cyan)),
+        ]),
+        None => Line::from(Span::styled("> ", Style::default().fg(Color::DarkGray))),
+    };
+    frame.render_widget(Paragraph::new(line), inner);
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let hint = if app.review.chat.input.is_some() {
+        "CHAT  Enter:send  Esc:cancel"
+    } else if app.review.search.mode == SearchMode::Input {
+        "SEARCH  type query  Enter:rg  Esc:cancel"
+    } else if app.review.search.mode == SearchMode::Results {
+        "SEARCH RESULTS  j/k:result  Enter:open  /:new search  Esc:close"
+    } else {
+        "j/k:files  PgUp/PgDn:diff  h/l:wide  / or s:search  Enter:chat  g:agent  u:refresh  e/Esc:edit"
+    };
+    frame.render_widget(
+        Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
+        area,
+    );
+}
+
+fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+    let file = selected_file(app)
+        .map(|file| file.display_path())
+        .unwrap_or_else(|| "-".to_string());
+    let text = format!(
+        " REVIEW  {}  file {}  |  {}",
+        app.review.scope.label(),
+        file,
+        app.status
+    );
+    frame.render_widget(
+        Paragraph::new(text).style(Style::default().bg(Color::Indexed(236)).fg(Color::White)),
+        area,
+    );
+}
+
+fn draw_dim(frame: &mut Frame, area: Rect, text: &str) {
+    frame.render_widget(
+        Paragraph::new(text)
+            .style(Style::default().fg(Color::DarkGray))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_error(frame: &mut Frame, area: Rect, text: &str) {
+    Clear.render(area, frame.buffer_mut());
+    frame.render_widget(
+        Paragraph::new(text)
+            .style(Style::default().fg(Color::Red))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn selected_file(app: &App) -> Option<ReviewFile> {
+    ready_files(app).and_then(|files| files.get(app.review.selected).cloned())
+}
+
+fn ready_files(app: &App) -> Option<&[ReviewFile]> {
+    match &app.review.files {
+        LoadState::Ready(files) => Some(files),
+        _ => None,
+    }
+}
+
+fn file_count(app: &App) -> usize {
+    ready_files(app).map_or(0, <[ReviewFile]>::len)
+}
+
+fn max_diff_scroll(app: &App) -> usize {
+    let Some(file) = selected_file(app) else {
+        return 0;
+    };
+    match app.review.diffs.get(&file.path) {
+        Some(LoadState::Ready(FileDiff {
+            kind: FileDiffKind::Text { rows, .. },
+            ..
+        })) => rows.len().saturating_sub(1),
+        _ => 0,
+    }
+}
+
+fn current_search_result(app: &App) -> Option<&RgMatch> {
+    match &app.review.search.results {
+        LoadState::Ready(results) => results.get(app.review.search.selected),
+        _ => None,
+    }
+}
+
+fn clip_text(text: &str, width: usize, x_scroll: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    text.chars().skip(x_scroll).take(width).collect()
+}
+
+fn status_style(status: crate::review::files::ReviewFileStatus) -> Style {
+    use crate::review::files::ReviewFileStatus;
+    match status {
+        ReviewFileStatus::Added | ReviewFileStatus::Untracked => Style::default().fg(Color::Green),
+        ReviewFileStatus::Deleted => Style::default().fg(Color::Red),
+        ReviewFileStatus::Renamed | ReviewFileStatus::Copied => Style::default().fg(Color::Blue),
+        ReviewFileStatus::Conflict => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ReviewFileStatus::Modified | ReviewFileStatus::TypeChanged => {
+            Style::default().fg(Color::Yellow)
+        }
+    }
+}
+
+fn chat_role_label(role: ReviewChatRole) -> &'static str {
+    match role {
+        ReviewChatRole::User => "you",
+        ReviewChatRole::Assistant => "agent",
+        ReviewChatRole::System => "system",
+    }
+}
+
+fn plain_text_key(key: KeyEvent) -> bool {
+    !(key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER))
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::AgentKind;
+
+    #[test]
+    fn clip_text_applies_horizontal_scroll() {
+        assert_eq!(clip_text("abcdef", 3, 0), "abc");
+        assert_eq!(clip_text("abcdef", 3, 2), "cde");
+    }
+
+    #[test]
+    fn review_state_starts_side_by_side_with_default_agent() {
+        let state = ReviewState::new(AgentKind::Claude);
+
+        assert_eq!(state.layout, ReviewLayout::SideBySide);
+        assert_eq!(state.scope, ReviewScope::HeadToWorkingTree);
+        assert_eq!(state.chat.agent, AgentKind::Claude);
+    }
+}
