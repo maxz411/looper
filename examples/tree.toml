@@ -1,0 +1,29 @@
+# A fan-out + join graph. Nodes 2 and 3 run in parallel after 1; node 4 joins them.
+# Uses read-only sandbox and trivial prompts so it is cheap to smoke-test.
+title = "smoke test"
+cwd = "."
+sandbox = "read-only"
+context_window = 200000
+agent = "codex"
+
+[[nodes]]
+id = "1"
+title = "contracts"          # optional; hidden by default in the editor
+prompt = "Reply with exactly: CONTRACTS-OK"
+engagement = "new"
+
+[[nodes]]
+id = "2"
+prompt = "Reply with exactly: A-OK"
+blockers = ["1"]
+engagement = { auto = 75 }
+
+[[nodes]]
+id = "3"
+prompt = "Reply with exactly: B-OK"
+blockers = ["1"]
+
+[[nodes]]
+id = "4"
+prompt = "Summarize what the upstream nodes produced, then reply DONE."
+blockers = ["2", "3"]        # a join: runs only after 2 and 3 complete

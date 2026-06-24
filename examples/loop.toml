@@ -1,0 +1,12 @@
+# A self-improving task loop. Compiles to: plan -> (task1 + review) -> (task2 + review) -> final review,
+# all sharing one conversation. Read-only + trivial prompts so it is cheap to smoke-test.
+title = "loop smoke test"
+cwd = "."
+sandbox = "read-only"
+agent = "codex"
+engagement = "share"
+max_review_retries = 1
+tasks = [
+  "Reply with exactly: TASK-ONE-OK",
+  "Reply with exactly: TASK-TWO-OK",
+]
