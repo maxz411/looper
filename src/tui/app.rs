@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -385,15 +385,27 @@ impl App {
     // --- input -------------------------------------------------------------
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        if self.mode != Mode::Review && key.kind != KeyEventKind::Press {
+            return;
+        }
         if self.restore_modal {
+            if key.kind != KeyEventKind::Press {
+                return;
+            }
             self.restore_key(key);
             return;
         }
         if self.steer.is_some() {
+            if key.kind != KeyEventKind::Press {
+                return;
+            }
             self.steer_key(key);
             return;
         }
         if self.select_mode {
+            if key.kind != KeyEventKind::Press {
+                return;
+            }
             self.select_key(key);
             return;
         }

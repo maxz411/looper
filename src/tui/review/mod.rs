@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -15,10 +15,13 @@ use crate::review::chat::{
 };
 use crate::review::diff::{DiffRowKind, FileDiff, FileDiffKind, SideBySideRow};
 use crate::review::files::{ReviewFile, ReviewScope};
-use crate::review::search::RgMatch;
+use crate::review::search::{ReviewSearchResult, RgMatch};
 use crate::tree::{AgentKind, SandboxMode};
 
 use super::app::{App, Mode};
+
+mod quick_search;
+use quick_search::{QuickSearchAccept, QuickSearchState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewLayout {
@@ -96,6 +99,8 @@ pub struct ReviewState {
     pub diff_scroll: usize,
     pub diff_x_scroll: usize,
     pub search: SearchState,
+    pub quick_search: Option<QuickSearchState>,
+    pub next_quick_search_request: u64,
     pub chat: ReviewChatState,
 }
 
@@ -110,6 +115,8 @@ impl ReviewState {
             diff_scroll: 0,
             diff_x_scroll: 0,
             search: SearchState::default(),
+            quick_search: None,
+            next_quick_search_request: 0,
             chat: ReviewChatState::new(default_agent),
         }
     }
@@ -125,6 +132,11 @@ pub enum ReviewEvent {
     SearchLoaded {
         query: String,
         result: Result<Vec<RgMatch>, String>,
+    },
+    QuickSearchLoaded {
+        request_id: u64,
+        query: String,
+        result: Result<Vec<ReviewSearchResult>, String>,
     },
     ChatAgent(AgentEvent),
     ChatFinished(Result<ReviewChatFinished, String>),
@@ -150,6 +162,13 @@ pub fn enter(app: &mut App) {
 }
 
 pub fn on_key(app: &mut App, key: KeyEvent) {
+    if app.review.quick_search.is_some() {
+        quick_search_key(app, key);
+        return;
+    }
+    if key.kind != KeyEventKind::Press {
+        return;
+    }
     if app.review.chat.input.is_some() {
         chat_input_key(app, key);
         return;
@@ -169,6 +188,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
             app.set_status("ready");
         }
         KeyCode::Char('u') => reload_files(app),
+        KeyCode::Char(' ') => start_quick_search(app, true),
         KeyCode::Char('/') | KeyCode::Char('s') => start_search(app),
         KeyCode::Enter => start_chat_input(app),
         KeyCode::Char('g') => cycle_chat_agent(app),
@@ -189,7 +209,18 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
 }
 
 pub fn on_paste(app: &mut App, text: String) {
-    if let Some(input) = &mut app.review.chat.input {
+    if app.review.quick_search.is_some() {
+        if let Some(search) = &mut app.review.quick_search {
+            for ch in text
+                .trim_end_matches(['\n', '\r'])
+                .chars()
+                .filter(|ch| !ch.is_control())
+            {
+                search.insert_char(ch);
+            }
+        }
+        queue_quick_search(app);
+    } else if let Some(input) = &mut app.review.chat.input {
         input.push_str(text.trim_end_matches(['\n', '\r']));
     } else if app.review.search.mode == SearchMode::Input {
         app.review
@@ -256,6 +287,36 @@ pub fn on_event(app: &mut App, event: ReviewEvent) {
                 }
             }
         }
+        ReviewEvent::QuickSearchLoaded {
+            request_id,
+            query,
+            result,
+        } => {
+            let applied = app
+                .review
+                .quick_search
+                .as_mut()
+                .is_some_and(|search| search.apply_results(request_id, result));
+            if !applied {
+                return;
+            }
+            match app
+                .review
+                .quick_search
+                .as_ref()
+                .map(|search| &search.results)
+            {
+                Some(LoadState::Ready(results)) => app.set_status(format!(
+                    "quick search `{query}` found {} file{}",
+                    results.len(),
+                    plural(results.len())
+                )),
+                Some(LoadState::Failed(error)) => {
+                    app.set_status(format!("quick search `{query}` failed: {error}"));
+                }
+                _ => {}
+            }
+        }
         ReviewEvent::ChatAgent(event) => on_agent_event(app, event),
         ReviewEvent::ChatFinished(result) => {
             app.review.chat.running = false;
@@ -299,6 +360,9 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
 
     draw_main_panel(frame, app, body[0]);
     draw_chat_panel(frame, app, body[1]);
+    if app.review.quick_search.is_some() {
+        draw_quick_search_popup(frame, app, body[0]);
+    }
     draw_footer(frame, app, sections[1]);
     draw_status(frame, app, sections[2]);
 }
@@ -308,6 +372,7 @@ fn reload_files(app: &mut App) {
     app.review.selected = 0;
     app.review.diffs.clear();
     app.review.search = SearchState::default();
+    app.review.quick_search = None;
     app.review.diff_scroll = 0;
     app.review.diff_x_scroll = 0;
     let cwd = app.tree.cwd.clone();
@@ -377,6 +442,163 @@ fn scroll_diff(app: &mut App, delta: isize) {
         app.review.diff_scroll = app.review.diff_scroll.saturating_sub(delta.unsigned_abs());
     }
     app.review.diff_scroll = app.review.diff_scroll.min(max_diff_scroll(app));
+}
+
+fn start_quick_search(app: &mut App, opened_by_held_space: bool) {
+    let request_id = next_quick_search_request(app);
+    app.review.quick_search = Some(QuickSearchState::new(request_id, opened_by_held_space));
+    app.set_status("quick search: type to search review files");
+}
+
+fn quick_search_key(app: &mut App, key: KeyEvent) {
+    let release_accepts = key.kind == KeyEventKind::Release
+        && key.code == KeyCode::Char(' ')
+        && app
+            .review
+            .quick_search
+            .as_ref()
+            .is_some_and(|search| search.opened_by_held_space);
+    if release_accepts {
+        accept_quick_search(app, "release");
+        return;
+    }
+    if key.kind != KeyEventKind::Press {
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc => cancel_quick_search(app, "quick search canceled"),
+        KeyCode::Enter => accept_quick_search(app, "enter"),
+        KeyCode::Backspace => {
+            if let Some(search) = &mut app.review.quick_search {
+                search.backspace();
+            }
+            queue_quick_search(app);
+        }
+        KeyCode::Up => move_quick_search_result(app, -1),
+        KeyCode::Down => move_quick_search_result(app, 1),
+        KeyCode::Char(' ') => {}
+        KeyCode::Char(c) if plain_text_key(key) => {
+            if let Some(search) = &mut app.review.quick_search {
+                search.insert_char(c);
+            }
+            queue_quick_search(app);
+        }
+        _ => {}
+    }
+}
+
+fn queue_quick_search(app: &mut App) {
+    let request_id = next_quick_search_request(app);
+    let query = {
+        let Some(search) = &mut app.review.quick_search else {
+            return;
+        };
+        search.start_request(request_id);
+        search.query.trim().to_string()
+    };
+    if query.is_empty() {
+        app.set_status("quick search: type to search review files");
+        return;
+    }
+
+    let files = match &app.review.files {
+        LoadState::Ready(files) => files.clone(),
+        LoadState::Loading => {
+            if let Some(search) = &mut app.review.quick_search {
+                search.apply_results(
+                    request_id,
+                    Err("review files are still loading".to_string()),
+                );
+            }
+            app.set_status("quick search blocked: review files are still loading");
+            return;
+        }
+        LoadState::Failed(error) => {
+            if let Some(search) = &mut app.review.quick_search {
+                search.apply_results(request_id, Err(format!("review file load failed: {error}")));
+            }
+            app.set_status(format!(
+                "quick search blocked: review file load failed: {error}"
+            ));
+            return;
+        }
+        LoadState::Idle => {
+            if let Some(search) = &mut app.review.quick_search {
+                search.apply_results(request_id, Err("review files are not loaded".to_string()));
+            }
+            app.set_status("quick search blocked: review files are not loaded");
+            return;
+        }
+    };
+
+    let cwd = app.tree.cwd.clone();
+    let tx = app.review_tx.clone();
+    let query_for_task = query.clone();
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            crate::review::search::search_review_files(&cwd, &files, &query_for_task)
+        })
+        .await
+        .map_err(|error| format!("quick search rg task panicked: {error}"))
+        .and_then(|result| result.map_err(|error| format!("{error:#}")));
+        let _ = tx.send(ReviewEvent::QuickSearchLoaded {
+            request_id,
+            query,
+            result,
+        });
+    });
+}
+
+fn accept_quick_search(app: &mut App, source: &str) {
+    let outcome = app
+        .review
+        .quick_search
+        .as_ref()
+        .map(QuickSearchState::accept)
+        .unwrap_or(QuickSearchAccept::EmptyQuery);
+    match outcome {
+        QuickSearchAccept::Select(path) => match select_file_path(app, &path) {
+            Ok(()) => {
+                app.review.quick_search = None;
+                app.set_status(format!(
+                    "quick search {source}: selected {}",
+                    path.display()
+                ));
+            }
+            Err(error) => app.set_status(format!("quick search {source} failed: {error}")),
+        },
+        QuickSearchAccept::EmptyQuery => {
+            app.review.quick_search = None;
+            app.set_status("quick search closed: query was empty");
+        }
+        QuickSearchAccept::NoResults => {
+            app.review.quick_search = None;
+            app.set_status("quick search closed: no results");
+        }
+        QuickSearchAccept::Pending => {
+            app.set_status("quick search still loading; Enter selects when results are ready");
+        }
+        QuickSearchAccept::Failed(error) => {
+            app.set_status(format!("quick search failed: {error}"));
+        }
+    }
+}
+
+fn cancel_quick_search(app: &mut App, status: &str) {
+    app.review.quick_search = None;
+    app.set_status(status);
+}
+
+fn move_quick_search_result(app: &mut App, delta: isize) {
+    if let Some(search) = &mut app.review.quick_search {
+        search.move_selection(delta);
+    }
+}
+
+fn next_quick_search_request(app: &mut App) -> u64 {
+    app.review.next_quick_search_request = app.review.next_quick_search_request.wrapping_add(1);
+    app.review.next_quick_search_request
 }
 
 fn start_search(app: &mut App) {
@@ -474,22 +696,30 @@ fn select_search_result(app: &mut App) {
         app.set_status("review search has no result to select");
         return;
     };
-    let Some(files) = ready_files(app) else {
-        app.set_status("review search cannot select: file list is not ready");
-        return;
-    };
-    let Some(index) = files.iter().position(|file| file.path == path) else {
-        app.set_status(format!(
-            "rg result {} is not in the current review file list",
-            path.display()
-        ));
-        return;
-    };
+    match select_file_path(app, &path) {
+        Ok(()) => {
+            app.review.search.mode = SearchMode::Idle;
+            app.set_status(format!("selected {}", path.display()));
+        }
+        Err(error) => app.set_status(format!("review search cannot select: {error}")),
+    }
+}
+
+fn select_file_path(app: &mut App, path: &Path) -> Result<(), String> {
+    let files = ready_files(app).ok_or_else(|| "file list is not ready".to_string())?;
+    let index = files
+        .iter()
+        .position(|file| file.path == path)
+        .ok_or_else(|| {
+            format!(
+                "result {} is not in the current review file list",
+                path.display()
+            )
+        })?;
     app.review.selected = index;
     app.review.diff_scroll = 0;
-    app.review.search.mode = SearchMode::Idle;
     ensure_selected_diff(app);
-    app.set_status(format!("selected {}", path.display()));
+    Ok(())
 }
 
 fn start_chat_input(app: &mut App) {
@@ -800,6 +1030,83 @@ fn draw_search(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn draw_quick_search_popup(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(search) = &app.review.quick_search else {
+        return;
+    };
+    let popup = centered_rect(78, 58, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(format!(" quick search: {} ", search.query));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let sections = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    match &search.results {
+        LoadState::Idle if search.query.trim().is_empty() => {
+            draw_dim(frame, sections[0], "type to search review files");
+        }
+        LoadState::Idle => draw_dim(frame, sections[0], "no search has run yet"),
+        LoadState::Loading => draw_dim(frame, sections[0], "running rg --json..."),
+        LoadState::Failed(error) => draw_error(frame, sections[0], error),
+        LoadState::Ready(results) if results.is_empty() => {
+            draw_dim(frame, sections[0], "no file results");
+        }
+        LoadState::Ready(results) => {
+            draw_quick_search_results(frame, search, results, sections[0]);
+        }
+    }
+    let hint = "type query  Up/Down result  release Space select  Enter select  Esc cancel";
+    frame.render_widget(
+        Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
+        sections[1],
+    );
+}
+
+fn draw_quick_search_results(
+    frame: &mut Frame,
+    search: &QuickSearchState,
+    results: &[ReviewSearchResult],
+    area: Rect,
+) {
+    let height = area.height as usize;
+    let start = search.selected.saturating_sub(height / 2);
+    let end = (start + height).min(results.len());
+    let items = results[start..end]
+        .iter()
+        .enumerate()
+        .map(|(offset, result)| {
+            let index = start + offset;
+            let selected = index == search.selected;
+            let style = if selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            let location = result
+                .line_number
+                .map(|line| {
+                    let column = result.column.map(|c| format!(":{c}")).unwrap_or_default();
+                    format!(":{line}{column}")
+                })
+                .unwrap_or_default();
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{}{} ", result.path.display(), location), style),
+                Span::styled(result.preview.clone(), Style::default().fg(Color::DarkGray)),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(List::new(items), area);
+}
+
 fn draw_diff(frame: &mut Frame, app: &App, area: Rect) {
     let Some(file) = selected_file(app) else {
         draw_dim(frame, area, "select a changed file");
@@ -971,14 +1278,16 @@ fn draw_chat_input(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let hint = if app.review.chat.input.is_some() {
+    let hint = if app.review.quick_search.is_some() {
+        "QUICK SEARCH  type query  Up/Down:result  release Space/Enter:select  Esc:cancel"
+    } else if app.review.chat.input.is_some() {
         "CHAT  Enter:send  Esc:cancel"
     } else if app.review.search.mode == SearchMode::Input {
         "SEARCH  type query  Enter:rg  Esc:cancel"
     } else if app.review.search.mode == SearchMode::Results {
         "SEARCH RESULTS  j/k:result  Enter:open  /:new search  Esc:close"
     } else {
-        "j/k:files  PgUp/PgDn:diff  h/l:wide  / or s:search  Enter:chat  g:agent  u:refresh  e/Esc:edit"
+        "hold Space:quick search  j/k:files  PgUp/PgDn:diff  h/l:wide  / or s:search  Enter:chat  g:agent  u:refresh  e/Esc:edit"
     };
     frame.render_widget(
         Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
@@ -1092,10 +1401,25 @@ fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::vertical([
+        Constraint::Percentage((100 - percent_y) / 2),
+        Constraint::Percentage(percent_y),
+        Constraint::Percentage((100 - percent_y) / 2),
+    ])
+    .split(area);
+    Layout::horizontal([
+        Constraint::Percentage((100 - percent_x) / 2),
+        Constraint::Percentage(percent_x),
+        Constraint::Percentage((100 - percent_x) / 2),
+    ])
+    .split(vertical[1])[1]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::AgentKind;
+    use crate::tree::{AgentKind, Tree};
 
     #[test]
     fn clip_text_applies_horizontal_scroll() {
@@ -1110,5 +1434,61 @@ mod tests {
         assert_eq!(state.layout, ReviewLayout::SideBySide);
         assert_eq!(state.scope, ReviewScope::HeadToWorkingTree);
         assert_eq!(state.chat.agent, AgentKind::Claude);
+    }
+
+    #[test]
+    fn space_press_opens_quick_search_in_review() {
+        let mut app = app_in_review();
+
+        on_key(&mut app, key(KeyCode::Char(' '), KeyEventKind::Press));
+
+        assert!(app.review.quick_search.is_some());
+    }
+
+    #[test]
+    fn space_repeat_does_not_add_to_quick_search_query() {
+        let mut app = app_in_review();
+
+        on_key(&mut app, key(KeyCode::Char(' '), KeyEventKind::Press));
+        on_key(&mut app, key(KeyCode::Char(' '), KeyEventKind::Repeat));
+
+        assert_eq!(
+            app.review
+                .quick_search
+                .as_ref()
+                .map(|search| search.query.as_str()),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn chat_input_keeps_space_as_text() {
+        let mut app = app_in_review();
+        app.review.chat.input = Some(String::new());
+
+        on_key(&mut app, key(KeyCode::Char(' '), KeyEventKind::Press));
+
+        assert!(app.review.quick_search.is_none());
+        assert_eq!(app.review.chat.input.as_deref(), Some(" "));
+    }
+
+    fn app_in_review() -> App {
+        let (run_tx, _run_rx) = mpsc::unbounded_channel();
+        let (review_tx, _review_rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            Tree::default(),
+            None,
+            AgentKind::Codex,
+            run_tx,
+            review_tx,
+            false,
+        );
+        app.mode = Mode::Review;
+        app.review.files = LoadState::Ready(Vec::new());
+        app
+    }
+
+    fn key(code: KeyCode, kind: KeyEventKind) -> KeyEvent {
+        KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind)
     }
 }

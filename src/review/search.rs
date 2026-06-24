@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,15 +15,41 @@ pub struct RgMatch {
     pub preview: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewSearchResult {
+    pub path: PathBuf,
+    pub line_number: Option<u64>,
+    pub column: Option<u64>,
+    pub preview: String,
+    pub score: usize,
+}
+
+pub fn search_review_files(
+    cwd: &Path,
+    files: &[ReviewFile],
+    query: &str,
+) -> Result<Vec<ReviewSearchResult>> {
+    let matches = search_files(cwd, query, files)?;
+    Ok(rank_review_matches(files, &matches, query))
+}
+
 pub fn search_files(cwd: &Path, query: &str, files: &[ReviewFile]) -> Result<Vec<RgMatch>> {
     let query = query.trim();
     if query.is_empty() {
         bail!("ripgrep query is empty");
     }
-    if files.is_empty() {
+    let searchable = files
+        .iter()
+        .filter(|file| cwd.join(&file.path).is_file())
+        .collect::<Vec<_>>();
+    if searchable.is_empty() {
         return Ok(Vec::new());
     }
 
+    let command_shape = format!(
+        "rg --json --line-number --column -- {query} <{} review files>",
+        searchable.len()
+    );
     let mut command = Command::new("rg");
     command
         .arg("--json")
@@ -31,26 +58,81 @@ pub fn search_files(cwd: &Path, query: &str, files: &[ReviewFile]) -> Result<Vec
         .arg("--")
         .arg(query)
         .current_dir(cwd);
-    for file in files {
+    for file in searchable {
         command.arg(&file.path);
     }
 
     let output = command
         .output()
-        .with_context(|| format!("failed to run rg --json in {}", cwd.display()))?;
+        .with_context(|| format!("failed to run `{command_shape}` in {}", cwd.display()))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     if !output.status.success() && output.status.code() != Some(1) {
+        let status = output
+            .status
+            .code()
+            .map_or_else(|| "signal".to_string(), |code| code.to_string());
         bail!(
-            "rg --json failed in {} for query `{}`: {}",
+            "`{}` failed in {} with status {}: {}",
+            command_shape,
             cwd.display(),
-            query,
+            status,
             stderr.trim()
         );
     }
 
     parse_rg_json(&stdout, query)
+}
+
+fn rank_review_matches(
+    files: &[ReviewFile],
+    matches: &[RgMatch],
+    query: &str,
+) -> Vec<ReviewSearchResult> {
+    let order = files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| (file.path.clone(), index))
+        .collect::<HashMap<_, _>>();
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+
+    for item in matches {
+        if !seen.insert(item.path.clone()) {
+            continue;
+        }
+        let score = order.get(&item.path).copied().unwrap_or(usize::MAX);
+        results.push(ReviewSearchResult {
+            path: item.path.clone(),
+            line_number: Some(item.line_number),
+            column: item.column,
+            preview: item.preview.clone(),
+            score,
+        });
+    }
+
+    let query = query.trim();
+    if !query.is_empty() {
+        for (index, file) in files.iter().enumerate() {
+            if seen.contains(&file.path) {
+                continue;
+            }
+            let display = file.display_path();
+            if display.contains(query) {
+                seen.insert(file.path.clone());
+                results.push(ReviewSearchResult {
+                    path: file.path.clone(),
+                    line_number: None,
+                    column: None,
+                    preview: format!("path: {display}"),
+                    score: index,
+                });
+            }
+        }
+    }
+
+    results
 }
 
 fn parse_rg_json(stdout: &str, query: &str) -> Result<Vec<RgMatch>> {
@@ -112,6 +194,7 @@ fn text_field<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::review::files::ReviewFileStatus;
 
     #[test]
     fn parses_match_events_only() {
@@ -129,6 +212,58 @@ mod tests {
                 column: Some(5),
                 preview: "let review = true;".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn ranks_first_match_per_file_and_adds_path_matches() {
+        let files = vec![
+            ReviewFile {
+                path: PathBuf::from("src/first.rs"),
+                old_path: None,
+                status: ReviewFileStatus::Modified,
+            },
+            ReviewFile {
+                path: PathBuf::from("deleted_target.rs"),
+                old_path: None,
+                status: ReviewFileStatus::Deleted,
+            },
+        ];
+        let matches = vec![
+            RgMatch {
+                path: PathBuf::from("src/first.rs"),
+                line_number: 3,
+                column: Some(7),
+                preview: "needle();".to_string(),
+            },
+            RgMatch {
+                path: PathBuf::from("src/first.rs"),
+                line_number: 8,
+                column: Some(1),
+                preview: "needle_again();".to_string(),
+            },
+        ];
+
+        let results = rank_review_matches(&files, &matches, "target");
+
+        assert_eq!(
+            results,
+            vec![
+                ReviewSearchResult {
+                    path: PathBuf::from("src/first.rs"),
+                    line_number: Some(3),
+                    column: Some(7),
+                    preview: "needle();".to_string(),
+                    score: 0,
+                },
+                ReviewSearchResult {
+                    path: PathBuf::from("deleted_target.rs"),
+                    line_number: None,
+                    column: None,
+                    preview: "path: deleted_target.rs".to_string(),
+                    score: 1,
+                },
+            ]
         );
     }
 }

@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::Result;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyEventKind,
+    Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use tokio::sync::mpsc;
@@ -31,7 +31,12 @@ pub async fn run(
     start_in_runner: bool,
 ) -> Result<()> {
     let mut terminal = ratatui::init();
-    execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
+    execute!(
+        std::io::stdout(),
+        EnableMouseCapture,
+        EnableBracketedPaste,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+    )?;
     // Tracks whether the terminal's mouse is currently captured by the app.
     // Selection and inline editing release it so native terminal selection/copy works.
     let mut mouse_captured = true;
@@ -95,7 +100,7 @@ pub async fn run(
 
         tokio::select! {
             maybe = input_rx.recv() => match maybe {
-                Some(Event::Key(key)) if key.kind == KeyEventKind::Press => app.on_key(key),
+                Some(Event::Key(key)) => app.on_key(key),
                 Some(Event::Paste(text)) => app.on_paste(text),
                 Some(Event::Mouse(mouse)) => {
                     if let Ok(area) = terminal.size() {
@@ -118,7 +123,8 @@ pub async fn run(
     let cleanup = execute!(
         std::io::stdout(),
         DisableMouseCapture,
-        DisableBracketedPaste
+        DisableBracketedPaste,
+        PopKeyboardEnhancementFlags
     );
     ratatui::restore();
     cleanup?;
