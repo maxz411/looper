@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 /// The captured result of one git invocation.
 pub struct GitOut {
     pub ok: bool,
+    pub status: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -18,6 +19,7 @@ impl GitOut {
     fn from_output(output: Output) -> GitOut {
         GitOut {
             ok: output.status.success(),
+            status: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }

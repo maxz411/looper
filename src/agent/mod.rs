@@ -9,6 +9,7 @@ pub mod compact;
 pub mod cursor;
 pub mod process;
 pub mod streamjson;
+pub mod structured;
 
 use std::path::PathBuf;
 use std::sync::Arc;

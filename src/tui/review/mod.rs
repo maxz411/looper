@@ -10,11 +10,13 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Widget,
 use tokio::sync::mpsc;
 
 use crate::agent::{self, AgentEvent, AgentOutcome, Conversation, SessionId};
+use crate::review::ai_order::{AiOrderFile, AiOrderRequest};
 use crate::review::chat::{
     ReviewChatMessage, ReviewChatPrompt, ReviewChatRole, build_review_prompt,
 };
 use crate::review::diff::{DiffRowKind, FileDiff, FileDiffKind, SideBySideRow};
 use crate::review::files::{ReviewFile, ReviewFileId, ReviewScope};
+use crate::review::ordering::{self, ReviewOrder, ReviewOrderMode};
 use crate::review::quick_access::{QuickAccessError, QuickAccessSlot, QuickAccessSlots};
 use crate::review::search::{ReviewSearchResult, RgMatch};
 use crate::tree::{AgentKind, SandboxMode};
@@ -53,6 +55,14 @@ pub enum SearchMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewPendingCommand {
     Pin,
+    Mode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderingRequest {
+    pub request_id: u64,
+    pub mode: ReviewOrderMode,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone)]
@@ -100,7 +110,8 @@ pub struct ReviewState {
     pub scope: ReviewScope,
     pub layout: ReviewLayout,
     pub files: LoadState<Vec<ReviewFile>>,
-    pub selected: usize,
+    pub order: ReviewOrder,
+    pub selected: Option<ReviewFileId>,
     pub diffs: HashMap<PathBuf, LoadState<FileDiff>>,
     pub diff_scroll: usize,
     pub diff_x_scroll: usize,
@@ -109,6 +120,8 @@ pub struct ReviewState {
     pub next_quick_search_request: u64,
     pub quick_access: QuickAccessSlots,
     pub pending: Option<ReviewPendingCommand>,
+    pub ordering_request: Option<OrderingRequest>,
+    pub next_order_request: u64,
     pub chat: ReviewChatState,
 }
 
@@ -118,7 +131,8 @@ impl ReviewState {
             scope: ReviewScope::HeadToWorkingTree,
             layout: ReviewLayout::SideBySide,
             files: LoadState::Idle,
-            selected: 0,
+            order: ReviewOrder::new(ReviewOrderMode::Smart, Vec::new()),
+            selected: None,
             diffs: HashMap::new(),
             diff_scroll: 0,
             diff_x_scroll: 0,
@@ -127,6 +141,8 @@ impl ReviewState {
             next_quick_search_request: 0,
             quick_access: QuickAccessSlots::default(),
             pending: None,
+            ordering_request: None,
+            next_order_request: 0,
             chat: ReviewChatState::new(default_agent),
         }
     }
@@ -147,6 +163,12 @@ pub enum ReviewEvent {
         request_id: u64,
         query: String,
         result: Result<Vec<ReviewSearchResult>, String>,
+    },
+    OrderingLoaded {
+        request_id: u64,
+        mode: ReviewOrderMode,
+        fingerprint: String,
+        result: Result<Vec<ReviewFileId>, String>,
     },
     ChatAgent(AgentEvent),
     ChatFinished(Result<ReviewChatFinished, String>),
@@ -204,6 +226,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('u') => reload_files(app),
         KeyCode::Char(' ') => start_quick_search(app, true),
         KeyCode::Char('p') => start_pin_command(app),
+        KeyCode::Char('m') => start_mode_command(app),
         KeyCode::Char(c) if QuickAccessSlot::from_digit(c).is_some() => {
             if let Some(slot) = QuickAccessSlot::from_digit(c) {
                 jump_quick_access(app, slot);
@@ -254,8 +277,10 @@ pub fn on_event(app: &mut App, event: ReviewEvent) {
     match event {
         ReviewEvent::FilesLoaded(result) => match result {
             Ok(files) => {
+                let order = ordering::alphabetical_order(&files);
                 app.review.files = LoadState::Ready(files);
-                app.review.selected = 0;
+                app.review.order = ReviewOrder::new(ReviewOrderMode::Alphabetical, order);
+                select_existing_or_first(app);
                 app.review.diff_scroll = 0;
                 let count = file_count(app);
                 if count == 0 {
@@ -269,10 +294,13 @@ pub fn on_event(app: &mut App, event: ReviewEvent) {
                         plural(count)
                     ));
                     ensure_selected_diff(app);
+                    start_smart_order(app);
                 }
             }
             Err(error) => {
                 app.review.files = LoadState::Failed(error.clone());
+                app.review.order = ReviewOrder::new(ReviewOrderMode::Smart, Vec::new());
+                app.review.selected = None;
                 app.set_status(format!("review files failed: {error}"));
             }
         },
@@ -337,6 +365,12 @@ pub fn on_event(app: &mut App, event: ReviewEvent) {
                 _ => {}
             }
         }
+        ReviewEvent::OrderingLoaded {
+            request_id,
+            mode,
+            fingerprint,
+            result,
+        } => on_ordering_loaded(app, request_id, mode, &fingerprint, result),
         ReviewEvent::ChatAgent(event) => on_agent_event(app, event),
         ReviewEvent::ChatFinished(result) => {
             app.review.chat.running = false;
@@ -389,7 +423,9 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
 
 fn reload_files(app: &mut App) {
     app.review.files = LoadState::Loading;
-    app.review.selected = 0;
+    app.review.selected = None;
+    app.review.order = ReviewOrder::new(ReviewOrderMode::Smart, Vec::new());
+    app.review.ordering_request = None;
     app.review.diffs.clear();
     app.review.search = SearchState::default();
     app.review.quick_search = None;
@@ -447,18 +483,251 @@ fn select_relative_file(app: &mut App, delta: isize) {
         app.set_status("review: no changed files");
         return;
     }
-    let current = app.review.selected as isize;
+    let current = selected_index(app).unwrap_or(0) as isize;
     let next = (current + delta).clamp(0, count.saturating_sub(1) as isize) as usize;
-    if next != app.review.selected {
+    if Some(next) != selected_index(app) {
         select_file_index(app, next);
     }
 }
 
 fn select_file_index(app: &mut App, index: usize) {
-    app.review.selected = index;
+    let Some(file_id) = ordered_files(app).and_then(|files| files.get(index).map(ReviewFile::id))
+    else {
+        app.review.selected = None;
+        return;
+    };
+    select_file_by_id(app, &file_id).ok();
+}
+
+fn apply_alphabetical_order(app: &mut App) {
+    let Some(files) = ready_files(app) else {
+        app.set_status("alphabetical ordering blocked: review files are not loaded");
+        return;
+    };
+    let order = ordering::alphabetical_order(files);
+    apply_order(app, ReviewOrderMode::Alphabetical, order);
+    app.review.ordering_request = None;
+    app.set_status("ordering: alphabetical");
+}
+
+fn start_smart_order(app: &mut App) {
+    let Some(files) = ready_files(app) else {
+        app.set_status("smart ordering blocked: review files are not loaded");
+        return;
+    };
+    if files.is_empty() {
+        app.set_status("smart ordering blocked: no changed files");
+        return;
+    }
+    let files = files.to_vec();
+    let fingerprint = ordering::files_fingerprint(&files);
+    let request_id = next_order_request(app);
+    app.review.ordering_request = Some(OrderingRequest {
+        request_id,
+        mode: ReviewOrderMode::Smart,
+        fingerprint: fingerprint.clone(),
+    });
+    let cwd = app.tree.cwd.clone();
+    let scope = app.review.scope;
+    let tx = app.review_tx.clone();
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            ordering::smart_order(&cwd, scope, &files).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("smart ordering task panicked: {error}"))
+        .and_then(|result| result);
+        let _ = tx.send(ReviewEvent::OrderingLoaded {
+            request_id,
+            mode: ReviewOrderMode::Smart,
+            fingerprint,
+            result,
+        });
+    });
+    app.set_status("ordering: smart loading");
+}
+
+fn start_ai_order(app: &mut App) {
+    let Some(files) = ready_files(app) else {
+        app.set_status("AI ordering blocked: review files are not loaded");
+        return;
+    };
+    if files.is_empty() {
+        app.set_status("AI ordering blocked: no changed files");
+        return;
+    }
+    let contexts = files
+        .iter()
+        .map(|file| AiOrderFile {
+            file: file.clone(),
+            diff_summary: diff_summary_for_file(app, file),
+        })
+        .collect::<Vec<_>>();
+    let fingerprint = ordering::files_fingerprint(files);
+    let request_id = next_order_request(app);
+    app.review.ordering_request = Some(OrderingRequest {
+        request_id,
+        mode: ReviewOrderMode::Ai,
+        fingerprint: fingerprint.clone(),
+    });
+
+    let cwd = app.tree.cwd.clone();
+    let scope = app.review.scope;
+    let agent = agent::build_agent(app.review.chat.agent);
+    let tx = app.review_tx.clone();
+    tokio::spawn(async move {
+        let result = crate::review::ai_order::request_ai_order(
+            agent,
+            AiOrderRequest {
+                cwd,
+                scope,
+                files: contexts,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string());
+        let _ = tx.send(ReviewEvent::OrderingLoaded {
+            request_id,
+            mode: ReviewOrderMode::Ai,
+            fingerprint,
+            result,
+        });
+    });
+    app.set_status(format!(
+        "ordering: ai loading with {}",
+        app.review.chat.agent.label()
+    ));
+}
+
+fn on_ordering_loaded(
+    app: &mut App,
+    request_id: u64,
+    mode: ReviewOrderMode,
+    fingerprint: &str,
+    result: Result<Vec<ReviewFileId>, String>,
+) {
+    let Some(request) = app.review.ordering_request.clone() else {
+        return;
+    };
+    if request.request_id != request_id {
+        return;
+    }
+    let current_fingerprint = current_files_fingerprint(app);
+    app.review.ordering_request = None;
+    if request.mode != mode || request.fingerprint != fingerprint {
+        app.set_status(format!(
+            "ignored stale {} ordering response for a superseded request",
+            mode.label()
+        ));
+        return;
+    }
+    if current_fingerprint.as_deref() != Some(fingerprint) {
+        app.set_status(format!(
+            "ignored stale {} ordering response because the review file set changed",
+            mode.label()
+        ));
+        return;
+    }
+
+    match result {
+        Ok(order) => {
+            apply_order(app, mode, order);
+            app.set_status(format!("ordering: {}", mode.label()));
+        }
+        Err(error) => {
+            eprintln!(
+                "review {} ordering failed: {}; scope={}; selected_file={}; file_count={}",
+                mode.label(),
+                error,
+                app.review.scope.label(),
+                selected_file_id_for_log(app),
+                file_count(app)
+            );
+            app.set_status(format!(
+                "{} ordering failed: {}; press m{} to try again",
+                mode_error_label(mode),
+                error,
+                mode_chord_digit(mode)
+            ));
+        }
+    }
+}
+
+fn apply_order(app: &mut App, mode: ReviewOrderMode, file_ids: Vec<ReviewFileId>) {
+    app.review.order = ReviewOrder::new(mode, file_ids);
+    select_existing_or_first(app);
+    ensure_selected_diff(app);
+}
+
+fn select_existing_or_first(app: &mut App) {
+    let selected_still_present = app.review.selected.as_ref().is_some_and(|selected| {
+        app.review
+            .order
+            .file_ids
+            .iter()
+            .any(|file_id| file_id == selected)
+    });
+    if selected_still_present {
+        return;
+    }
+    app.review.selected = app.review.order.file_ids.first().cloned();
     app.review.diff_scroll = 0;
     app.review.diff_x_scroll = 0;
-    ensure_selected_diff(app);
+}
+
+fn next_order_request(app: &mut App) -> u64 {
+    app.review.next_order_request = app.review.next_order_request.wrapping_add(1);
+    app.review.next_order_request
+}
+
+fn current_files_fingerprint(app: &App) -> Option<String> {
+    ready_files(app).map(ordering::files_fingerprint)
+}
+
+fn diff_summary_for_file(app: &App, file: &ReviewFile) -> Option<String> {
+    match app.review.diffs.get(&file.path)? {
+        LoadState::Ready(diff) => match &diff.kind {
+            FileDiffKind::Binary { message } => Some(format!("binary diff: {message}")),
+            FileDiffKind::Text { rows, notice } => {
+                let added = rows
+                    .iter()
+                    .filter(|row| matches!(row.kind, DiffRowKind::Added))
+                    .count();
+                let removed = rows
+                    .iter()
+                    .filter(|row| matches!(row.kind, DiffRowKind::Removed))
+                    .count();
+                let modified = rows
+                    .iter()
+                    .filter(|row| matches!(row.kind, DiffRowKind::Modified))
+                    .count();
+                let notice = notice.as_deref().unwrap_or("text diff");
+                Some(format!(
+                    "{notice}: {} rows, {added} added, {removed} removed, {modified} modified",
+                    rows.len()
+                ))
+            }
+        },
+        LoadState::Loading => Some("diff loading".to_string()),
+        LoadState::Failed(error) => Some(format!("diff load failed: {error}")),
+        LoadState::Idle => None,
+    }
+}
+
+fn mode_error_label(mode: ReviewOrderMode) -> &'static str {
+    match mode {
+        ReviewOrderMode::Ai => "AI",
+        ReviewOrderMode::Smart => "smart",
+        ReviewOrderMode::Alphabetical => "alphabetical",
+    }
+}
+
+fn mode_chord_digit(mode: ReviewOrderMode) -> &'static str {
+    match mode {
+        ReviewOrderMode::Smart => "1",
+        ReviewOrderMode::Alphabetical => "2",
+        ReviewOrderMode::Ai => "3",
+    }
 }
 
 fn start_pin_command(app: &mut App) {
@@ -466,9 +735,15 @@ fn start_pin_command(app: &mut App) {
     app.set_status("pin quick access: press p1..p9 or Esc");
 }
 
+fn start_mode_command(app: &mut App) {
+    app.review.pending = Some(ReviewPendingCommand::Mode);
+    app.set_status("ordering mode: press m1 smart, m2 alphabetical, m3 ai, or Esc");
+}
+
 fn pending_review_key(app: &mut App, key: KeyEvent) {
     match app.review.pending {
         Some(ReviewPendingCommand::Pin) => pin_pending_key(app, key),
+        Some(ReviewPendingCommand::Mode) => mode_pending_key(app, key),
         None => {}
     }
 }
@@ -483,6 +758,31 @@ fn pin_pending_key(app: &mut App, key: KeyEvent) {
         },
         _ => invalid_pin_chord(app, key.code),
     }
+}
+
+fn mode_pending_key(app: &mut App, key: KeyEvent) {
+    app.review.pending = None;
+    match key.code {
+        KeyCode::Esc => app.set_status("ordering mode canceled"),
+        KeyCode::Char('1') => start_smart_order(app),
+        KeyCode::Char('2') => apply_alphabetical_order(app),
+        KeyCode::Char('3') => start_ai_order(app),
+        _ => invalid_mode_chord(app, key.code),
+    }
+}
+
+fn invalid_mode_chord(app: &mut App, code: KeyCode) {
+    let detail = format!(
+        "invalid mode chord m{}; use m1 smart, m2 alphabetical, m3 ai",
+        key_code_label(&code)
+    );
+    eprintln!(
+        "review ordering mode chord failed: {detail}; scope={}; selected_file={}; file_count={}",
+        app.review.scope.label(),
+        selected_file_id_for_log(app),
+        file_count(app)
+    );
+    app.set_status(detail);
 }
 
 fn pin_quick_access(app: &mut App, slot: QuickAccessSlot) {
@@ -888,11 +1188,17 @@ fn select_file_path(app: &mut App, path: &Path) -> Result<(), String> {
 
 fn select_file_by_id(app: &mut App, file_id: &ReviewFileId) -> Result<(), String> {
     let files = ready_files(app).ok_or_else(|| "file list is not ready".to_string())?;
-    let index = files
+    files
         .iter()
-        .position(|file| file.id() == *file_id)
+        .find(|file| file.id() == *file_id)
         .ok_or_else(|| format!("file {file_id} is not in the current review file list"))?;
-    select_file_index(app, index);
+    let changed = app.review.selected.as_ref() != Some(file_id);
+    app.review.selected = Some(file_id.clone());
+    if changed {
+        app.review.diff_scroll = 0;
+        app.review.diff_x_scroll = 0;
+    }
+    ensure_selected_diff(app);
     Ok(())
 }
 
@@ -1065,7 +1371,11 @@ fn push_final_message_if_new(app: &mut App, final_message: String) {
 fn draw_main_panel(frame: &mut Frame, app: &App, area: Rect) {
     let title = match app.review.layout {
         ReviewLayout::SideBySide => {
-            format!(" review | {} | side-by-side ", app.review.scope.label())
+            format!(
+                " review | {} | side-by-side | ordering: {} ",
+                app.review.scope.label(),
+                ordering_label(app)
+            )
         }
     };
     let block = Block::default().borders(Borders::ALL).title(title);
@@ -1106,16 +1416,21 @@ fn draw_file_list(frame: &mut Frame, app: &App, area: Rect) {
         LoadState::Loading => draw_dim(frame, inner, "loading changed files..."),
         LoadState::Failed(error) => draw_error(frame, inner, error),
         LoadState::Ready(files) if files.is_empty() => draw_dim(frame, inner, "no changed files"),
-        LoadState::Ready(files) => {
+        LoadState::Ready(_) => {
+            let Some(files) = ordered_files(app) else {
+                draw_dim(frame, inner, "review files are not loaded");
+                return;
+            };
             let height = inner.height as usize;
-            let start = app.review.selected.saturating_sub(height / 2);
+            let selected_index = selected_index(app);
+            let start = selected_index.unwrap_or(0).saturating_sub(height / 2);
             let end = (start + height).min(files.len());
             let items = files[start..end]
                 .iter()
                 .enumerate()
                 .map(|(offset, file)| {
                     let index = start + offset;
-                    let selected = index == app.review.selected;
+                    let selected = Some(index) == selected_index;
                     let badge = slot_badge_for_file(app, file);
                     let style = if selected {
                         Style::default()
@@ -1473,13 +1788,22 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         "SEARCH RESULTS  j/k:result  Enter:open  /:new search  Esc:close"
     } else if app.review.pending == Some(ReviewPendingCommand::Pin) {
         "PIN  assign:p1..p9  Esc:cancel"
+    } else if app.review.pending == Some(ReviewPendingCommand::Mode) {
+        "MODE  smart:m1  alphabetical:m2  ai:m3  Esc:cancel"
     } else {
-        "hold Space:quick search  p*:pin  1..9:jump  j/k:files  PgUp/PgDn:diff  h/l:wide  / or s:search  Enter:chat  g:agent  u:refresh  e/Esc:edit"
+        "hold Space:quick search  m*:mode  p*:pin  1..9:jump  j/k:files  PgUp/PgDn:diff  h/l:wide  / or s:search  Enter:chat  g:agent  u:refresh  e/Esc:edit"
     };
     frame.render_widget(
         Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
         area,
     );
+}
+
+fn ordering_label(app: &App) -> String {
+    match &app.review.ordering_request {
+        Some(request) => format!("{} loading", request.mode.label()),
+        None => app.review.order.mode.label().to_string(),
+    }
 }
 
 fn slot_badge_for_file(app: &App, file: &ReviewFile) -> Option<QuickAccessSlot> {
@@ -1529,7 +1853,11 @@ fn draw_error(frame: &mut Frame, area: Rect, text: &str) {
 }
 
 fn selected_file(app: &App) -> Option<ReviewFile> {
-    ready_files(app).and_then(|files| files.get(app.review.selected).cloned())
+    let selected = app.review.selected.as_ref()?;
+    ready_files(app)?
+        .iter()
+        .find(|file| file.id() == *selected)
+        .cloned()
 }
 
 fn ready_files(app: &App) -> Option<&[ReviewFile]> {
@@ -1539,8 +1867,21 @@ fn ready_files(app: &App) -> Option<&[ReviewFile]> {
     }
 }
 
+fn ordered_files(app: &App) -> Option<Vec<ReviewFile>> {
+    ready_files(app).map(|files| ordering::files_in_order(files, &app.review.order.file_ids))
+}
+
+fn selected_index(app: &App) -> Option<usize> {
+    let selected = app.review.selected.as_ref()?;
+    app.review
+        .order
+        .file_ids
+        .iter()
+        .position(|file_id| file_id == selected)
+}
+
 fn file_count(app: &App) -> usize {
-    ready_files(app).map_or(0, <[ReviewFile]>::len)
+    ordered_files(app).map_or(0, |files| files.len())
 }
 
 fn max_diff_scroll(app: &App) -> usize {
@@ -1677,7 +2018,7 @@ mod tests {
         let mut app = app_in_review();
         let files = vec![review_file("src/first.rs"), review_file("src/second.rs")];
         let first_id = files[0].id();
-        app.review.files = LoadState::Ready(files);
+        set_review_files(&mut app, files);
 
         on_key(&mut app, key(KeyCode::Char('p'), KeyEventKind::Press));
         on_key(&mut app, key(KeyCode::Char('1'), KeyEventKind::Press));
@@ -1695,25 +2036,26 @@ mod tests {
         let mut app = app_in_review();
         let files = vec![review_file("src/first.rs"), review_file("src/second.rs")];
         let first_id = files[0].id();
-        app.review.files = LoadState::Ready(files);
-        app.review.selected = 1;
+        let second_id = files[1].id();
+        set_review_files(&mut app, files);
+        app.review.selected = Some(second_id);
         app.review
             .diffs
             .insert(PathBuf::from("src/first.rs"), LoadState::Loading);
         app.review
             .quick_access
-            .pin(QuickAccessSlot::from_digit('1').unwrap(), first_id);
+            .pin(QuickAccessSlot::from_digit('1').unwrap(), first_id.clone());
 
         on_key(&mut app, key(KeyCode::Char('1'), KeyEventKind::Press));
 
-        assert_eq!(app.review.selected, 0);
+        assert_eq!(app.review.selected, Some(first_id));
         assert_eq!(app.status, "quick access slot 1: selected M src/first.rs");
     }
 
     #[test]
     fn bare_digit_reports_empty_slot() {
         let mut app = app_in_review();
-        app.review.files = LoadState::Ready(vec![review_file("src/first.rs")]);
+        set_review_files(&mut app, vec![review_file("src/first.rs")]);
 
         on_key(&mut app, key(KeyCode::Char('1'), KeyEventKind::Press));
 
@@ -1734,13 +2076,15 @@ mod tests {
     #[test]
     fn digit_inside_chat_input_is_text_not_jump() {
         let mut app = app_in_review();
-        app.review.files = LoadState::Ready(vec![review_file("src/first.rs")]);
+        let first = review_file("src/first.rs");
+        let first_id = first.id();
+        set_review_files(&mut app, vec![first]);
         app.review.chat.input = Some(String::new());
 
         on_key(&mut app, key(KeyCode::Char('1'), KeyEventKind::Press));
 
         assert_eq!(app.review.chat.input.as_deref(), Some("1"));
-        assert_eq!(app.review.selected, 0);
+        assert_eq!(app.review.selected, Some(first_id));
     }
 
     #[test]
@@ -1760,6 +2104,108 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mode_chord_m2_applies_alphabetical_order_and_keeps_selection() {
+        let mut app = app_in_review();
+        let zed = review_file("z.rs");
+        let alpha = review_file("a.rs");
+        let zed_id = zed.id();
+        set_review_files(&mut app, vec![zed.clone(), alpha.clone()]);
+        app.review.order = ReviewOrder::new(ReviewOrderMode::Smart, vec![zed.id(), alpha.id()]);
+        app.review.selected = Some(zed_id.clone());
+        app.review
+            .diffs
+            .insert(zed.path.clone(), LoadState::Loading);
+
+        on_key(&mut app, key(KeyCode::Char('m'), KeyEventKind::Press));
+        on_key(&mut app, key(KeyCode::Char('2'), KeyEventKind::Press));
+
+        assert_eq!(app.review.pending, None);
+        assert_eq!(app.review.order.mode, ReviewOrderMode::Alphabetical);
+        assert_eq!(app.review.order.file_ids, vec![alpha.id(), zed.id()]);
+        assert_eq!(app.review.selected, Some(zed_id));
+    }
+
+    #[test]
+    fn pending_mode_digit_wins_over_quick_access_jump() {
+        let mut app = app_in_review();
+        let zed = review_file("z.rs");
+        let alpha = review_file("a.rs");
+        let zed_id = zed.id();
+        set_review_files(&mut app, vec![zed.clone(), alpha.clone()]);
+        app.review.order = ReviewOrder::new(ReviewOrderMode::Smart, vec![zed.id(), alpha.id()]);
+        app.review.selected = Some(zed_id.clone());
+        app.review
+            .diffs
+            .insert(zed.path.clone(), LoadState::Loading);
+        app.review
+            .quick_access
+            .pin(QuickAccessSlot::from_digit('2').unwrap(), alpha.id());
+
+        on_key(&mut app, key(KeyCode::Char('m'), KeyEventKind::Press));
+        on_key(&mut app, key(KeyCode::Char('2'), KeyEventKind::Press));
+
+        assert_eq!(app.review.order.mode, ReviewOrderMode::Alphabetical);
+        assert_eq!(app.review.selected, Some(zed_id));
+    }
+
+    #[test]
+    fn ordering_loaded_keeps_selected_file_when_present() {
+        let mut app = app_in_review();
+        let first = review_file("first.rs");
+        let second = review_file("second.rs");
+        let second_id = second.id();
+        set_review_files(&mut app, vec![first.clone(), second.clone()]);
+        app.review.selected = Some(second_id.clone());
+        app.review
+            .diffs
+            .insert(second.path.clone(), LoadState::Loading);
+        let fingerprint = current_files_fingerprint(&app).unwrap();
+        app.review.ordering_request = Some(OrderingRequest {
+            request_id: 7,
+            mode: ReviewOrderMode::Smart,
+            fingerprint: fingerprint.clone(),
+        });
+
+        on_ordering_loaded(
+            &mut app,
+            7,
+            ReviewOrderMode::Smart,
+            &fingerprint,
+            Ok(vec![second.id(), first.id()]),
+        );
+
+        assert_eq!(app.review.order.mode, ReviewOrderMode::Smart);
+        assert_eq!(app.review.selected, Some(second_id));
+        assert_eq!(app.status, "ordering: smart");
+    }
+
+    #[test]
+    fn ai_ordering_failure_keeps_previous_order() {
+        let mut app = app_in_review();
+        let first = review_file("first.rs");
+        set_review_files(&mut app, vec![first.clone()]);
+        let previous_order = app.review.order.clone();
+        let fingerprint = current_files_fingerprint(&app).unwrap();
+        app.review.ordering_request = Some(OrderingRequest {
+            request_id: 3,
+            mode: ReviewOrderMode::Ai,
+            fingerprint: fingerprint.clone(),
+        });
+
+        on_ordering_loaded(
+            &mut app,
+            3,
+            ReviewOrderMode::Ai,
+            &fingerprint,
+            Err("duplicate file id M first.rs in structured response".to_string()),
+        );
+
+        assert_eq!(app.review.order, previous_order);
+        assert!(app.status.contains("AI ordering failed"));
+        assert!(app.status.contains("press m3 to try again"));
+    }
+
     fn app_in_review() -> App {
         let (run_tx, _run_rx) = mpsc::unbounded_channel();
         let (review_tx, _review_rx) = mpsc::unbounded_channel();
@@ -1774,6 +2220,13 @@ mod tests {
         app.mode = Mode::Review;
         app.review.files = LoadState::Ready(Vec::new());
         app
+    }
+
+    fn set_review_files(app: &mut App, files: Vec<ReviewFile>) {
+        let order = ordering::alphabetical_order(&files);
+        app.review.selected = order.first().cloned();
+        app.review.order = ReviewOrder::new(ReviewOrderMode::Alphabetical, order);
+        app.review.files = LoadState::Ready(files);
     }
 
     fn review_file(path: &str) -> ReviewFile {
