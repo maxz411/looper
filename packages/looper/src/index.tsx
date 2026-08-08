@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Looper: an Ink TUI for building and running agent loops (the port of src/main.rs).
+// Looper: an Ink TUI for building and running agent loops.
 
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";

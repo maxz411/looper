@@ -1,4 +1,4 @@
-// A minimal unbounded async channel, standing in for tokio's mpsc in the port.
+// A minimal unbounded async channel.
 //
 // Senders never block. `receive()` resolves with the next value or `undefined`
 // once the channel is closed and drained.

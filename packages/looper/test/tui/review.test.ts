@@ -1,6 +1,5 @@
-// Port of the unit tests from src/tui/review/mod.rs. The mouse-wheel test is
-// dropped (Ink has no mouse events) and key-release/repeat cases become plain
-// presses, which the handler ignores the same way.
+// Review-mode state and input tests. Ink has no mouse or key-release events, so
+// repeat cases use plain presses that the handler ignores in the same way.
 
 import { describe, expect, test } from "bun:test";
 

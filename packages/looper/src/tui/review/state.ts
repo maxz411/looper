@@ -1,4 +1,4 @@
-// Review-mode TUI state: the port of the state types from src/tui/review/mod.rs.
+// Review-mode TUI state.
 // Key/event handling lives in index.ts and rendering in render.tsx; this module
 // holds the data shapes plus the pure state-derived helpers they share.
 
@@ -23,7 +23,7 @@ import type { AgentKind } from "../../tree.ts";
 import type { App } from "../store.ts";
 import type { QuickSearchState } from "./quick-search.ts";
 
-/** Rust's `Result<T, String>` carried inside review events. */
+/** A result value carried inside review events. */
 export type Result<T> = { ok: true; value: T } | { ok: false; error: string };
 
 export const ok = <T>(value: T): Result<T> => ({ ok: true, value });

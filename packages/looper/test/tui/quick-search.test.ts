@@ -1,4 +1,4 @@
-// Port of the unit tests from src/tui/review/quick_search.rs.
+// Quick-search state tests.
 
 import { describe, expect, test } from "bun:test";
 

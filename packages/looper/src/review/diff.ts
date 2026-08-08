@@ -248,7 +248,7 @@ function parseRangeStart(range: string, header: string): number {
 	return Number.parseInt(first, 10);
 }
 
-/** Equivalent of Rust's `str::lines`: split on `\n`, strip one trailing `\r`, no final empty line. */
+/** Split on `\n`, strip one trailing `\r`, and omit a final empty line. */
 function splitLines(text: string): string[] {
 	if (text.length === 0) {
 		return [];

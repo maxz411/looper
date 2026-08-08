@@ -1,13 +1,12 @@
 // Pure character-grid helpers for the graph pane: a virtual canvas of styled
 // cells, box/edge drawing, spinner + status glyphs, and text measurement.
-// This is the framework-free half of the port of src/tui/render.rs; the React
-// components in ../render.tsx blit these cells into <Text> rows.
+// React components in ../render.tsx blit these cells into <Text> rows.
 
 import type { NodePhase, NodeStatus } from "../../run.ts";
 import type { Rect } from "../graph.ts";
 import { rectBottom, rectRight } from "../graph.ts";
 
-/** The subset of ratatui `Style` the renderer uses, in Ink prop terms. */
+/** The cell styles supported by the Ink renderer. */
 export interface CellStyle {
 	color?: string;
 	backgroundColor?: string;
@@ -35,8 +34,8 @@ export function styleEq(a: CellStyle, b: CellStyle): boolean {
 
 /**
  * An off-screen buffer anchored at (0, 0). The whole graph is drawn into it,
- * then the scrolled window is blitted into the pane — clipping partial cards
- * on every edge for free (the ratatui `Buffer` in the Rust renderer).
+ * then the scrolled window is blitted into the pane, clipping partial cards
+ * on every edge.
  */
 export class Canvas {
 	readonly width: number;
@@ -74,8 +73,8 @@ export class Canvas {
 	}
 
 	/**
-	 * Write styled spans starting at (x, y), clipped to `maxWidth` columns
-	 * (ratatui `Buffer::set_line`). Returns the column after the last cell.
+	 * Write styled spans starting at (x, y), clipped to `maxWidth` columns.
+	 * Returns the column after the last cell.
 	 */
 	writeSpans(x: number, y: number, spans: Array<[string, CellStyle]>, maxWidth: number): number {
 		let cx = x;
@@ -107,7 +106,7 @@ export class Canvas {
 	}
 }
 
-/** Draw a single-line border box (ratatui `Borders::ALL`). */
+/** Draw a single-line border box. */
 export function drawBox(canvas: Canvas, rect: Rect, style: CellStyle): void {
 	if (rect.width < 1 || rect.height < 1) return;
 	const right = rectRight(rect) - 1;
@@ -310,8 +309,8 @@ export function visualRows(text: string, width: number): string[] {
 }
 
 /**
- * Clip styled spans to `width` columns (ratatui rows hard-clip at the pane
- * edge; Ink's own truncation would append an ellipsis instead).
+ * Clip styled spans to `width` columns. Ink's own truncation would append an
+ * ellipsis instead of hard-clipping at the pane edge.
  */
 export function clipSpans(
 	spans: Array<[string, CellStyle]>,
@@ -346,8 +345,8 @@ export function centeredRect(percentX: number, percentY: number, area: Rect): Re
 }
 
 /**
- * Clamp a cursor byte-index into `text` to a valid character boundary (never
- * splitting a surrogate pair), mirroring the Rust `cursor_boundary`.
+ * Clamp a cursor index into `text` to a valid character boundary, never
+ * splitting a surrogate pair.
  */
 export function cursorBoundary(text: string, cursor: number): number {
 	let at = Math.max(0, Math.min(cursor, text.length));

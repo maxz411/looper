@@ -1,7 +1,7 @@
 // Rendering only: turn `App` state into Ink widgets. No business logic here.
-// Port of src/tui/render.rs (ratatui → Ink). The graph pane is drawn onto a
-// virtual character canvas (components/canvas.ts) and blitted into <Text>
-// rows; every other pane maps ratatui blocks onto the `Pane` component.
+// The graph pane is drawn onto a virtual character canvas
+// (components/canvas.ts) and blitted into <Text> rows; other panes use the
+// `Pane` component.
 
 import { Box, Text } from "ink";
 import React from "react";
@@ -41,7 +41,7 @@ import { ReviewScreen } from "./review/index.ts";
 import { footerText } from "./shortcuts.ts";
 import { fieldIsVariable, type App, type Field, type LineKind } from "./store.ts";
 
-/** Background of the status/steer/select-hint bars (ratatui `Color::Indexed(236)`). */
+/** Background of the status, steer, and select-hint bars. */
 const BAR_BG = "#303030";
 
 export function Screen({ app }: { app: App }): React.JSX.Element {
@@ -49,8 +49,7 @@ export function Screen({ app }: { app: App }): React.JSX.Element {
 	if (area.width < 2 || area.height < 2) {
 		return <Box />;
 	}
-	// Ink has no z-layers, so each modal replaces the screen, topmost first
-	// (the Rust renderer paints them last for the same visual result).
+	// Ink has no z-layers, so each modal replaces the screen, topmost first.
 	if (app.quitConfirmModal) {
 		return <QuitConfirmModal app={app} area={area} />;
 	}
@@ -101,8 +100,8 @@ function padLine(text: string, width: number): string {
 
 /**
  * Stack rendered lines inside a single <Text> separated by newlines. A fixed
- * overflow-hidden box clips one flex item cleanly at the bottom (like ratatui);
- * many sibling <Text> rows would get squeezed and overlap instead.
+ * overflow-hidden box clips one flex item cleanly at the bottom; many sibling
+ * <Text> rows would get squeezed and overlap instead.
  */
 function stackedLines(lines: React.ReactNode[]): React.ReactNode {
 	return (

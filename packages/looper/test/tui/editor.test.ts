@@ -1,6 +1,4 @@
-// Port of the unit tests from src/tui/editor.rs (add_chord_tests + tests) and
-// the editor-related tests at the bottom of src/tui/app.rs (live-edit guards,
-// quit flows), driven through the TS `Key` shape.
+// Editor behavior driven through the TypeScript `Key` shape.
 
 import { describe, expect, test } from "bun:test";
 
@@ -331,7 +329,7 @@ describe("insert mode", () => {
 	});
 });
 
-describe("live-edit guards (from app.rs)", () => {
+describe("live-edit guards", () => {
 	test("live editor blocks prompt edit for started nodes", () => {
 		const app = appWithNode(undefined, "do work");
 		attachRun(app);
@@ -381,7 +379,7 @@ describe("live-edit guards (from app.rs)", () => {
 	});
 });
 
-describe("quit flows (from app.rs)", () => {
+describe("quit flows", () => {
 	test("ctrl+c asks before quitting when work is running", () => {
 		const app = appWithNode(undefined, "do work");
 		const commands = attachRun(app);

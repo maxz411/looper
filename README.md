@@ -5,10 +5,9 @@ by `blockers`) is scheduled over coding-agent CLIs (codex, claude, cursor-agent)
 with per-node git worktrees, engagement strategies (share/new/auto conversations),
 workflow variables, and control blocks (`goto` / `if` / `switch`).
 
-This is the **Bun + TypeScript + Ink** port of the original Rust/ratatui
-implementation (still in `src/` for reference during the transition). The
-project layout follows the [pi](https://github.com/earendil-works/pi) monorepo
-conventions so that pi's agent runtime can be integrated next:
+Looper is implemented with **Bun + TypeScript + Ink**. The project layout
+follows the [pi](https://github.com/earendil-works/pi) monorepo conventions so
+that pi's agent runtime can be integrated next:
 
 - `@earendil-works/pi-agent-core` and `@earendil-works/pi-ai` are already
   installed as dependencies of `packages/looper`.
@@ -23,7 +22,7 @@ conventions so that pi's agent runtime can be integrated next:
 packages/looper/
   src/
     index.tsx        CLI entry (bin: looper)
-    cli.ts           argument parsing (port of clap surface)
+    cli.ts           argument parsing and command surface
     tree.ts          the data model: nodes, blockers, validation, TOML round-trip
     workflow.ts      "loop" specs compiled into trees
     engagement.ts    share/new/auto conversation strategies
@@ -35,7 +34,7 @@ packages/looper/
     agent/           the swappable agent layer (codex/claude/cursor adapters)
     review/          diff review logic (files, diffs, search, ordering, AI order)
     tui/             Ink TUI (editor, runner, review screens)
-  test/              bun tests (ports of the Rust unit tests)
+  test/              Bun test suite
 examples/            example tree/loop TOML files
 ```
 
@@ -59,12 +58,12 @@ Global flags: `-C/--cwd`, `--agent codex|cursor|claude`, `--model`, `--effort`,
 `--codex-model`, `--codex-effort`, `--cursor-model`, `--claude-model`,
 `--claude-effort`, `--claude-fallback-model`, `--headless`.
 
-## Notes on the port
+## Implementation notes
 
-- Tree TOML files and `.run.json` sidecars are wire-compatible with the Rust
-  version (snake_case on disk, camelCase in memory).
-- tokio tasks/channels became Promises plus a small `Channel` util; task aborts
-  became `AbortSignal`s threaded through `AgentRequest`.
+- Tree TOML files and `.run.json` sidecars retain the established wire format
+  (snake_case on disk, camelCase in memory).
+- Engine concurrency uses Promises plus a small `Channel` utility. Cancellation
+  is threaded through `AgentRequest` with `AbortSignal`.
 - Ink has no mouse events or key-release events, so the TUI is keyboard-only;
-  everything else is a 1:1 port. Select mode simply renders borderless text
-  (native terminal selection always works since the mouse is never captured).
+  select mode renders borderless text so native terminal selection remains
+  available.

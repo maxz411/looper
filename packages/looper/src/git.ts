@@ -1,6 +1,4 @@
-// Shared git plumbing. The Rust source split sync/async runners; in Bun every
-// subprocess is async, so one runner covers both callers. They share one
-// `GitOut` shape.
+// Shared asynchronous git plumbing with one `GitOut` result shape.
 
 /** The captured result of one git invocation. */
 export interface GitOut {

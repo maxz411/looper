@@ -1,4 +1,4 @@
-// Command-line surface (the port of the clap definitions in src/cli.rs).
+// Command-line surface.
 // Trees are authored in the editor and stored as TOML; the CLI opens the
 // editor or runs stored trees/workflows.
 

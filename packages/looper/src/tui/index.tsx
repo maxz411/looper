@@ -1,5 +1,5 @@
 // Terminal setup and the Ink event loop that ties input, run events, and
-// redraws together (the port of src/tui/mod.rs).
+// redraws together.
 
 import { Box, render, Text, useApp, useInput, useStdout } from "ink";
 import React, { useEffect, useSyncExternalStore } from "react";

@@ -1,6 +1,4 @@
-// Tests for the pure canvas/text helpers behind the Ink view layer
-// (port of the `render_tests` module in src/tui/render.rs, plus coverage for
-// the helpers that replaced ratatui's Buffer/Paragraph machinery).
+// Tests for the pure canvas and text helpers behind the Ink view layer.
 
 import { describe, expect, test } from "bun:test";
 

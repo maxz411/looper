@@ -43,7 +43,7 @@ export class QuickAccessSlots {
 		throw new QuickAccessError({ kind: "missing-file", slot, fileId });
 	}
 
-	/** Entries in ascending slot order (the Rust version used a BTreeMap). */
+	/** Entries in ascending slot order. */
 	private sortedEntries(): Array<[QuickAccessSlot, ReviewFileId]> {
 		return [...this.slots.entries()].sort((left, right) => left[0] - right[0]);
 	}

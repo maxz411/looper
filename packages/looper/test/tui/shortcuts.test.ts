@@ -1,4 +1,4 @@
-// Port of the unit tests from src/tui/shortcuts.rs.
+// Shortcut surface tests.
 
 import { describe, expect, test } from "bun:test";
 

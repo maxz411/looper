@@ -1,5 +1,4 @@
-// Quick file search state for review mode: the port of
-// src/tui/review/quick_search.rs.
+// Quick file search state for review mode.
 
 import type { ReviewFileId, ReviewSearchResult } from "../../review/index.ts";
 import type { LoadState, Result } from "./state.ts";

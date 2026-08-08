@@ -288,7 +288,7 @@ function cmpNumber(left: number, right: number): number {
 	return left < right ? -1 : left > right ? 1 : 0;
 }
 
-/** Option ordering: undefined sorts before any value, matching Rust's `None < Some`. */
+/** Optional-value ordering: undefined sorts before every defined value. */
 function cmpOptional(left: string | undefined, right: string | undefined): number {
 	if (left === undefined && right === undefined) {
 		return 0;

@@ -1,4 +1,3 @@
-/target
 node_modules/
 
 # Transient per-run state (plans, worktree bookkeeping).

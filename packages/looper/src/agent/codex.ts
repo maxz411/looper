@@ -129,8 +129,7 @@ export class CodexAgent implements Agent {
 		try {
 			result = await streamCommand("codex", args, req.cwd, () => {});
 		} catch (error) {
-			// Mirror the Rust cleanup order: the out file is removed even when the
-			// spawn itself failed.
+			// Remove the output file even when spawning the process itself failed.
 			await rm(outFile, { force: true }).catch(() => {});
 			throw error;
 		}

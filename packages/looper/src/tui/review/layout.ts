@@ -1,7 +1,5 @@
-// Review screen geometry: the port of the ratatui layout math from
-// src/tui/review/mod.rs (review_screen_layout, side_by_side_* and
-// centered_rect). Input handlers and the renderer share these numbers so
-// scroll clamping always matches what is drawn.
+// Review screen geometry. Input handlers and the renderer share these numbers
+// so scroll clamping always matches what is drawn.
 
 import { innerRect, type Rect } from "../graph.ts";
 

@@ -120,7 +120,7 @@ export class RunState {
 	branch = new Map<NodeId, string>();
 	gotoVisits = new Map<NodeId, number>();
 	variables = new Map<string, VariableEvaluation>();
-	/** Not persisted (mirrors the Rust `#[serde(skip)]`). */
+	/** Transient runtime metrics; deliberately excluded from sidecar persistence. */
 	usage = new Map<NodeId, TokenUsage>();
 
 	static forTree(tree: Tree): RunState {
@@ -170,7 +170,7 @@ export class RunState {
 		}
 	}
 
-	/** JSON wire form matches the Rust sidecar exactly (snake_case keys). */
+	/** Stable sidecar wire form using snake_case keys. */
 	toJson(): string {
 		const variables: Record<string, unknown> = {};
 		for (const [name, evaluation] of this.variables) {
@@ -489,7 +489,7 @@ export class Engine {
 		this.driven = true;
 
 		// Pump the command channel into the engine inbox so done-messages and
-		// commands are consumed by one loop (tokio::select! in the original).
+		// commands are consumed by one centralized loop.
 		void (async () => {
 			for (;;) {
 				const command = await commands.receive();
@@ -804,7 +804,7 @@ export class Engine {
 				}
 				this.save();
 			} catch {
-				// mirror the Rust `if let Ok(...)`: commit failures are ignored here
+				// Best effort: a later integration attempt can retry dirty worktrees.
 			}
 			if (this.state.branch.size === 0) {
 				this.events({ kind: "notice", text: "nothing to integrate" });
@@ -832,7 +832,7 @@ export class Engine {
 		try {
 			await manager.removeRunWorktrees();
 		} catch {
-			// best-effort cleanup, mirroring the ignored Result in Rust
+			// Best effort: failed cleanup should not invalidate a completed integration.
 		}
 	}
 
@@ -1190,8 +1190,8 @@ export async function runPlanned(
 	const manager = await buildManager(tree, runDir.id, events);
 	let liveTree = tree;
 
-	// Race the sequential planning pass against commands, mirroring the Rust
-	// select loop: quit/pause interrupt planning; update-tree is deferred.
+	// Race the sequential planning pass against commands: quit/pause interrupt
+	// planning while update-tree is deferred.
 	const PLANNING_DONE = Symbol("planning-done");
 	const planning = writeRunPlans(tree, runDir, defaultAgent, events).then(
 		(plans) => ({ ok: true as const, plans }),
@@ -1908,12 +1908,12 @@ async function runNode(
 		try {
 			await manager.commitAll(worktree, `looper node ${id}`);
 		} catch {
-			// mirror the ignored Result in Rust
+			// Best effort: the agent outcome remains useful even if the commit fails.
 		}
 		try {
 			await manager.remove(worktree);
 		} catch {
-			// mirror the ignored Result in Rust
+			// Best effort: stale worktrees can be cleaned up by the run manager later.
 		}
 		branch = worktree.branch;
 	}
@@ -1981,7 +1981,7 @@ async function mergeBlockers(
 			try {
 				await manager.completeMerge(worktree);
 			} catch {
-				// mirror the ignored Result in Rust
+				// Best effort: the conflict report has already been surfaced to the caller.
 			}
 		}
 	}

@@ -50,7 +50,6 @@ export class WorktreeManager {
 	/**
 	 * Build a manager if `cwd` is a clean git repo with at least one commit;
 	 * otherwise return a reason so the caller can run nodes directly in `cwd`.
-	 * (Test-only in the Rust source; kept here for the same use.)
 	 */
 	static async tryNew(cwd: string): Promise<WorktreeInit> {
 		const nanos = Math.floor(Date.now() / 1000);

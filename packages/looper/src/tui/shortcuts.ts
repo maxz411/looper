@@ -1,8 +1,6 @@
 // Shortcut help for the TUI. Key dispatch stays in `editor.ts`/`store.ts`; this
 // module only describes the active shortcut surface so rendering and diagnostics
 // do not drift apart.
-//
-// Port of src/tui/shortcuts.rs.
 
 import type { BlockType } from "../tree.ts";
 

@@ -1,8 +1,6 @@
-// A bordered pane with an optional title embedded in the top border — the Ink
-// stand-in for ratatui's `Block::default().borders(Borders::ALL).title(..)`.
+// A bordered Ink pane with an optional title embedded in the top border.
 // Ink's built-in borders cannot carry a title, so the frame is drawn as text:
-// the title keeps the default style while the border takes the given one,
-// matching ratatui (border_style colors only the border cells).
+// the title keeps the default style while only the border takes the given one.
 
 import { Box, Text } from "ink";
 import React from "react";

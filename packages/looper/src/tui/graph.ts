@@ -20,7 +20,7 @@ export function rectContains(rect: Rect, x: number, y: number): boolean {
 	return x >= rect.x && x < rectRight(rect) && y >= rect.y && y < rectBottom(rect);
 }
 
-/** Shrink a rect by a one-cell border on every side (ratatui `Block::inner`). */
+/** Shrink a rect by a one-cell border on every side. */
 export function innerRect(rect: Rect): Rect {
 	return {
 		x: rect.x + 1,

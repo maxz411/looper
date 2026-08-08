@@ -1,8 +1,5 @@
-// Review mode: key handling, async loads, and event application. The port of
-// src/tui/review/mod.rs (input/update half; rendering lives in render.tsx).
-//
-// Rust spawned tokio tasks that reported back over a ReviewEvent mpsc channel;
-// here each load is a plain async function whose completion calls
+// Review mode: key handling, async loads, and event application. Rendering
+// lives in render.tsx. Each load is an async function whose completion calls
 // `onEvent(app, event)` followed by `app.invalidate()` via `sink`. Mouse
 // handling (on_mouse) is dropped — Ink has no mouse events — and with no
 // key-release events the hold-Space quick search is accepted with Enter.
@@ -372,7 +369,7 @@ function selectFileIndex(app: App, index: number): void {
 	try {
 		selectFileById(app, reviewFileId(file));
 	} catch {
-		// Matches the Rust `.ok()`: selection races are ignored.
+		// Selection races are harmless and can be ignored.
 	}
 }
 
@@ -753,7 +750,7 @@ function selectedFileIdForLog(app: App): string {
 	return file !== undefined ? reviewFileId(file).toString() : "-";
 }
 
-/** Human label for a key in chord error messages (Rust's key_code_label). */
+/** Human label for a key in chord error messages. */
 function keyLabel(key: Key): string {
 	if (key.char !== undefined) {
 		return key.char;

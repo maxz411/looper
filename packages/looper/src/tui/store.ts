@@ -2,8 +2,8 @@
 // it mutates the `Tree` only through `tree.ts` edit ops and drives runs through
 // the `run.ts` command channel.
 //
-// This is the port of src/tui/app.rs. Rendering is React/Ink; this store is
-// framework-free and views subscribe through `subscribe`/`version`.
+// Rendering is React/Ink; this store is framework-free and views subscribe
+// through `subscribe`/`version`.
 
 import { writeFileSync } from "node:fs";
 

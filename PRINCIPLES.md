@@ -1,7 +1,7 @@
 # Looper Principles
 
-Looper is a small Rust TUI for building and running agent workflows. These
-principles are the source of truth for future changes.
+Looper is a small Bun and TypeScript TUI for building and running agent
+workflows. These principles are the source of truth for future changes.
 
 ## 1. Elegance Over Cleverness
 
@@ -50,21 +50,21 @@ Every structural edit must preserve an acyclic graph.
 
 Keep graph logic pure:
 
-- `tree.rs`: data model, edit operations, validation, layout, TOML
-- `engagement.rs`: conversation strategy decisions
-- `workflow.rs`: task-loop-to-tree generation
+- `tree.ts`: data model, edit operations, validation, layout, TOML
+- `engagement.ts`: conversation strategy decisions
+- `workflow.ts`: task-loop-to-tree generation
 
 Keep IO at the edges:
 
 - `agent/`: process execution and CLI parsing
-- `run.rs`: async orchestration and run-state persistence
+- `run.ts`: async orchestration and run-state persistence
 - `tui/`: input, rendering, and calls into pure edit operations
 
 Business logic should not live in the TUI.
 
 ## 6. Agents Are Swappable
 
-The runner talks to agents only through the `Agent` trait. Codex, Cursor, and
+The runner talks to agents only through the `Agent` interface. Codex, Cursor, and
 Claude differences belong behind that interface.
 
 Adding a new agent should not require changes to the graph model, scheduler, TUI
@@ -111,7 +111,7 @@ The graph visualization should communicate dependency structure clearly:
 - titles optional and hidden by default
 - truncation uses `...` while preserving a little tail context
 
-Mouse and keyboard navigation should agree with what is rendered.
+Keyboard navigation should agree with what is rendered.
 
 ## 10. TOML Is the Artifact
 
@@ -134,8 +134,8 @@ expresses the behavior.
 
 ## 12. Verify Behavior, Not Just Compilation
 
-Changes should pass formatting, linting, and tests. Behavior that defines the
-model should have focused tests:
+Changes should pass formatting, type checking, and tests. Behavior that defines
+the model should have focused tests:
 
 - id allocation
 - cycle rejection

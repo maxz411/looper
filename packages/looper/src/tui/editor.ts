@@ -1,9 +1,7 @@
 // Vim-like modal editing. Pure tree mutations live in `tree.ts`; this file only
 // maps keystrokes to those ops and to the small editor state machine.
-//
-// Port of src/tui/editor.rs. Crossterm's KeyEvent becomes the normalized `Key`
-// from keys.ts; the SUPER ("command") modifier is not observable through Ink,
-// so those bindings are dropped and `key.meta` stands in for ALT.
+// Ink does not expose the SUPER ("command") modifier, so those bindings are
+// omitted and `key.meta` represents ALT.
 
 import {
 	ALL_BLOCKER,
@@ -1180,8 +1178,7 @@ function titleValue(buffer: string): string | undefined {
 // --- text editing -----------------------------------------------------------
 //
 // Cursor positions are UTF-16 code-unit offsets into `buffer`; boundary
-// handling keeps the cursor off the middle of a surrogate pair, mirroring the
-// Rust byte-offset/char-boundary logic.
+// handling keeps the cursor out of the middle of a surrogate pair.
 
 export function insertChar(editor: EditorState, c: string): void {
 	editor.cursor = clampBoundary(editor.buffer, editor.cursor);

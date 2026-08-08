@@ -4,9 +4,6 @@
 // a stash that includes untracked files. The stash is immediately reapplied so
 // the run still sees the user's current worktree. Restoring is intentionally
 // destructive, but only called after the user confirms in the TUI modal.
-//
-// The Rust source ran these synchronously; in Bun every subprocess is async,
-// so the checkpoint functions return promises instead.
 
 import { detail, run, type GitOut } from "./git.ts";
 

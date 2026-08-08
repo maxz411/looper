@@ -1,8 +1,7 @@
-// Review-mode rendering: the port of the draw half of src/tui/review/mod.rs.
-// All layout numbers come from layout.ts so the drawn panes match the scroll
-// math in index.ts. Borders are drawn manually (a ratatui Block keeps its title
-// inside the border row, which Ink's borderStyle cannot do) so content areas
-// keep the exact `width-2` x `height-2` geometry of the Rust original.
+// Review-mode rendering. All layout numbers come from layout.ts so the drawn
+// panes match the scroll math in index.ts. Borders are drawn manually because
+// Ink's borderStyle cannot keep a title inside the border row; this preserves
+// exact `width-2` x `height-2` content geometry.
 
 import { Box, Text } from "ink";
 import React from "react";
@@ -645,9 +644,8 @@ function ErrorText({ text }: { text: string }): React.JSX.Element {
 }
 
 /**
- * A manually drawn bordered pane. Ratatui blocks put the title in the top
- * border row and hand back a `width-2` x `height-2` inner area; drawing the
- * frame ourselves keeps that geometry exact under Ink.
+ * A manually drawn bordered pane that keeps the title in the top border row
+ * while preserving an exact `width-2` x `height-2` inner area under Ink.
  */
 function Frame({
 	width,

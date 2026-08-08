@@ -1,4 +1,4 @@
-// Ported from the #[cfg(test)] module in src/checkpoint.rs.
+// Checkpoint integration tests.
 
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";

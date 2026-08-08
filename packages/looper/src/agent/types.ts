@@ -40,8 +40,7 @@ export interface AgentRequest {
 	prompt: string;
 	/**
 	 * Cooperative cancellation: adapters must kill their child process and
-	 * resolve (typically as a failed outcome) when this fires. Stands in for
-	 * tokio's task abort in the Rust original.
+	 * resolve (typically as a failed outcome) when this fires.
 	 */
 	signal?: AbortSignal;
 }
