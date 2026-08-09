@@ -5,8 +5,14 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 
 import type { CodexConfig, SandboxMode } from "../tree.ts";
 import {
+	captureAgentInputCandidate,
+	fallbackFromFinalMessage,
+	parseNativeQuestionTool,
+} from "../multi-loop/normalize.ts";
+import {
 	asArray,
 	asBoolean,
+	cliErrorText,
 	asInteger,
 	asString,
 	extractJson,
@@ -60,38 +66,55 @@ export class CodexAgent implements Agent {
 			args.push(req.prompt);
 		}
 
-		const acc = newAcc();
-		const result = await streamCommand("codex", args, req.cwd, (line) =>
-			handleLine(line, sink, acc),
-		);
-
-		const raw = await readFile(outFile, "utf8").catch(() => undefined);
+		const acc = newCodexEventState();
+		let result;
+		let raw: string | undefined;
+		try {
+			result = await streamCommand(
+				"codex",
+				args,
+				req.cwd,
+				(line) => handleCodexLine(line, sink, acc),
+				req.signal,
+			);
+			raw = await readFile(outFile, "utf8").catch(() => undefined);
+		} finally {
+			await rm(outFile, { force: true }).catch(() => {});
+		}
 		const trimmed = raw?.trim();
 		const finalMessage = trimmed !== undefined && trimmed !== "" ? trimmed : acc.lastAssistant;
-		await rm(outFile, { force: true }).catch(() => {});
+		const fallback = fallbackFromFinalMessage(finalMessage);
 
-		let failed = acc.failed;
-		if (!result.exitOk) {
-			failed = true;
-			const detail = tail(result.stderr, 10);
-			sink({
-				kind: "error",
-				text: detail === "" ? "codex exited with a non-zero status" : detail,
-			});
-		}
-
-		return {
+		const captured = captureAgentInputCandidate({
 			sessionId: acc.session,
 			finalMessage,
 			usage: acc.usage,
-			failed,
-		};
+			failed: acc.turnStatus === "failed",
+			...(acc.inputRequest === undefined ? {} : { inputRequest: acc.inputRequest }),
+		});
+		let failed = captured.failed;
+		if (acc.pendingFallbackText !== undefined) {
+			const text = fallback?.precedingText ?? acc.pendingFallbackText;
+			if (text.trim() !== "") sink({ kind: "assistant", text });
+			acc.pendingFallbackText = undefined;
+		}
+		if (!result.exitOk && captured.inputRequest === undefined) {
+			failed = true;
+			if (!req.signal?.aborted) {
+				const detail = cliErrorText(result.stderr, "codex exited with a non-zero status");
+				sink({
+					kind: "error",
+					text: detail,
+				});
+			}
+		}
+
+		return { ...captured, failed };
 	}
 
 	async plan(req: PlanRequest): Promise<JsonValue> {
 		const schemaFile = tempPath("codex-schema", "json");
 		const outFile = tempPath("codex-plan", "txt");
-		await writeFile(schemaFile, JSON.stringify(req.schema));
 
 		const args = baseArgs(req.sandbox, outFile, req.cwd, this.options);
 		args.push("--ephemeral");
@@ -100,14 +123,15 @@ export class CodexAgent implements Agent {
 		args.push(req.prompt);
 
 		let result;
+		let raw: string | undefined;
 		try {
-			result = await streamCommand("codex", args, req.cwd, () => {});
+			await writeFile(schemaFile, JSON.stringify(req.schema));
+			result = await streamCommand("codex", args, req.cwd, () => {}, req.signal);
+			raw = await readFile(outFile, "utf8").catch(() => undefined);
 		} finally {
 			await rm(schemaFile, { force: true }).catch(() => {});
+			await rm(outFile, { force: true }).catch(() => {});
 		}
-
-		const raw = await readFile(outFile, "utf8").catch(() => undefined);
-		await rm(outFile, { force: true }).catch(() => {});
 
 		if (!result.exitOk) {
 			throw new Error(`codex planning failed: ${tail(result.stderr, 10)}`);
@@ -126,15 +150,13 @@ export class CodexAgent implements Agent {
 		args.push(req.prompt);
 
 		let result;
+		let raw: string | undefined;
 		try {
-			result = await streamCommand("codex", args, req.cwd, () => {});
-		} catch (error) {
-			// Remove the output file even when spawning the process itself failed.
+			result = await streamCommand("codex", args, req.cwd, () => {}, req.signal);
+			raw = await readFile(outFile, "utf8").catch(() => undefined);
+		} finally {
 			await rm(outFile, { force: true }).catch(() => {});
-			throw error;
 		}
-		const raw = await readFile(outFile, "utf8").catch(() => undefined);
-		await rm(outFile, { force: true }).catch(() => {});
 		if (!result.exitOk) {
 			throw new Error(`codex respond failed: ${tail(result.stderr, 10)}`);
 		}
@@ -176,6 +198,12 @@ export function baseArgs(
 		args.push("-c");
 		args.push(`model_reasoning_effort="${tomlBasicString(options.effort)}"`);
 	}
+	args.push("-c");
+	args.push(`service_tier="${options.fast ? "fast" : "default"}"`);
+	if (options.fast) {
+		args.push("-c");
+		args.push("features.fast_mode=true");
+	}
 
 	return args;
 }
@@ -184,21 +212,25 @@ function tomlBasicString(value: string): string {
 	return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
 }
 
-interface Acc {
+export interface CodexEventState {
 	session: SessionId | undefined;
 	usage: TokenUsage | undefined;
 	lastAssistant: string;
-	failed: boolean;
+	turnStatus: "completed" | "failed" | undefined;
+	inputRequest: import("../multi-loop/contracts.ts").AgentQuestionCandidate | undefined;
+	pendingFallbackText: string | undefined;
 }
 
-const newAcc = (): Acc => ({
+export const newCodexEventState = (): CodexEventState => ({
 	session: undefined,
 	usage: undefined,
 	lastAssistant: "",
-	failed: false,
+	turnStatus: undefined,
+	inputRequest: undefined,
+	pendingFallbackText: undefined,
 });
 
-function handleLine(line: string, sink: EventSink, acc: Acc): void {
+export function handleCodexLine(line: string, sink: EventSink, acc: CodexEventState): void {
 	const payload = extractJson(line);
 	let value: JsonValue;
 	try {
@@ -253,19 +285,32 @@ function handleLine(line: string, sink: EventSink, acc: Acc): void {
 			break;
 		}
 		case "turn.completed": {
+			acc.turnStatus = "completed";
 			const usage = parseUsage(value);
 			if (usage !== undefined) {
 				acc.usage = usage;
 			}
 			break;
 		}
-		case "turn.failed":
+		case "turn.failed": {
+			acc.turnStatus = "failed";
+			const msg =
+				asString(jsonGet(value, "message")) ??
+				asString(jsonGet(jsonGet(value, "error"), "message")) ??
+				"agent reported an error";
+			sink({ kind: "error", text: msg });
+			break;
+		}
 		case "error": {
 			const msg =
 				asString(jsonGet(value, "message")) ??
 				asString(jsonGet(jsonGet(value, "error"), "message")) ??
 				"agent reported an error";
-			acc.failed = true;
+			// Codex also emits `error` for recoverable stream failures while it
+			// retries the same turn. Treat it as a provisional failure so an
+			// error-only stream still fails, but never overwrite an already
+			// completed turn; a later `turn.completed` clears this state.
+			acc.turnStatus ??= "failed";
 			sink({ kind: "error", text: msg });
 			break;
 		}
@@ -274,14 +319,27 @@ function handleLine(line: string, sink: EventSink, acc: Acc): void {
 	}
 }
 
-function handleCompletedItem(item: JsonValue, sink: EventSink, acc: Acc): void {
+function handleCompletedItem(item: JsonValue, sink: EventSink, acc: CodexEventState): void {
+	const inputRequest = parseNativeQuestionTool(item);
+	if (inputRequest !== undefined) {
+		acc.inputRequest ??= inputRequest;
+		return;
+	}
 	const itemType = asString(jsonGet(item, "type")) ?? "";
 	switch (itemType) {
 		case "agent_message": {
 			const text = asString(jsonGet(item, "text"));
 			if (text !== undefined) {
+				if (acc.pendingFallbackText !== undefined) {
+					sink({ kind: "assistant", text: acc.pendingFallbackText });
+					acc.pendingFallbackText = undefined;
+				}
 				acc.lastAssistant = text;
-				sink({ kind: "assistant", text });
+				if (fallbackFromFinalMessage(text) === undefined) {
+					sink({ kind: "assistant", text });
+				} else {
+					acc.pendingFallbackText = text;
+				}
 			}
 			break;
 		}

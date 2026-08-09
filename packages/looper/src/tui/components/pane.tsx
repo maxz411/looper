@@ -36,11 +36,11 @@ export function Pane({
 		<Box flexDirection="column" width={width} height={height}>
 			<Text wrap="truncate">
 				<Text color={borderColor} bold={borderBold}>
-					┌
+					╭
 				</Text>
 				{shownTitle === "" ? null : <Text>{shownTitle}</Text>}
 				<Text color={borderColor} bold={borderBold}>
-					{"─".repeat(Math.max(0, innerWidth - titleWidth))}┐
+					{"─".repeat(Math.max(0, innerWidth - titleWidth))}╮
 				</Text>
 			</Text>
 			{innerHeight > 0 ? (
@@ -63,7 +63,7 @@ export function Pane({
 			) : null}
 			<Text wrap="truncate">
 				<Text color={borderColor} bold={borderBold}>
-					└{"─".repeat(innerWidth)}┘
+					╰{"─".repeat(innerWidth)}╯
 				</Text>
 			</Text>
 		</Box>

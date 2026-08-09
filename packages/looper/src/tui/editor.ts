@@ -5,6 +5,7 @@
 
 import {
 	ALL_BLOCKER,
+	DEFAULT_MAX_RETRIES,
 	isVariableName,
 	nextAgentKind,
 	type Blocker,
@@ -19,6 +20,7 @@ import {
 	type App,
 	type Dir,
 	type EditorState,
+	type EditorAction,
 	type Field,
 	type PendingCommand,
 	type PickerItem,
@@ -26,6 +28,101 @@ import {
 import type { Key } from "./keys.ts";
 import * as review from "./review/index.ts";
 import * as shortcuts from "./shortcuts.ts";
+
+const ACTION_LABELS: Record<EditorAction, string> = {
+	"edit-title": "edit title",
+	"edit-prompt": "edit prompt",
+	"edit-review-instructions": "edit review instructions",
+	"add-root": "add root",
+	"add-child": "add child",
+	"add-sibling": "add sibling",
+	"add-parent": "add parent",
+	"add-goto": "add goto",
+	"add-if": "add if",
+	"add-switch": "add switch",
+	"delete-node": "delete node (undo: u)",
+	"delete-children": "delete children (undo: u)",
+	"add-blocker": "add blocker",
+	"remove-blocker": "remove blocker",
+	"run-here": "run from selected node",
+	"copy-prompt": "copy prompt",
+};
+
+export function actionLabel(action: EditorAction): string {
+	return ACTION_LABELS[action];
+}
+
+/** Shared path for context-menu and keyboard editor actions. */
+export function executeAction(app: App, action: EditorAction): void {
+	switch (action) {
+		case "edit-title":
+			app.editor.field = "title";
+			enterInsert(app);
+			break;
+		case "edit-prompt":
+			app.editor.field = "prompt";
+			enterInsert(app);
+			break;
+		case "edit-review-instructions":
+			if (app.selectedNode()?.blockType !== "prompt") {
+				app.setStatus("only prompt nodes have review instructions");
+				break;
+			}
+			app.editor.field = "review-instructions";
+			enterInsert(app);
+			break;
+		case "add-root": {
+			app.recordUndo();
+			const id = addRoot(app);
+			selectAndInsert(app, id);
+			break;
+		}
+		case "add-child":
+			addChild(app);
+			break;
+		case "add-sibling":
+			addSibling(app);
+			break;
+		case "add-parent":
+			addParent(app);
+			break;
+		case "add-goto":
+			addGoto(app);
+			break;
+		case "add-if":
+			addIf(app);
+			break;
+		case "add-switch":
+			addSwitch(app);
+			break;
+		case "delete-node":
+			deleteNode(app);
+			break;
+		case "delete-children":
+			deleteChildren(app);
+			break;
+		case "add-blocker":
+			if (app.liveEditing() && !app.selectedNodeLiveEditable()) {
+				app.setStatus("live edit: selected node already started");
+			} else {
+				openPicker(app, "blocker");
+			}
+			break;
+		case "remove-blocker":
+			if (app.liveEditing() && !app.selectedNodeLiveEditable()) {
+				app.setStatus("live edit: selected node already started");
+			} else {
+				openPicker(app, "remove-blocker");
+			}
+			break;
+		case "run-here":
+			void app.startRunHere();
+			break;
+		case "copy-prompt":
+			copyPrompt(app);
+			break;
+	}
+}
 
 export function onKey(app: App, key: Key): void {
 	if (app.editor.picker !== undefined) {
@@ -113,6 +210,9 @@ function normalKey(app: App, key: Key): void {
 		case "g":
 			cycleAgent(app);
 			return;
+		case "F":
+			app.toggleCodexFast();
+			return;
 		case "i":
 			enterInsert(app);
 			return;
@@ -162,6 +262,9 @@ function liveNormalKey(app: App, key: Key): void {
 		case "t":
 			app.showTitles = !app.showTitles;
 			return;
+		case "F":
+			app.toggleCodexFast();
+			return;
 		case "j":
 			app.moveSelection("down");
 			return;
@@ -205,6 +308,7 @@ function liveNormalKey(app: App, key: Key): void {
 				switch (app.editor.field) {
 					case "prompt":
 					case "title":
+					case "review-instructions":
 						app.editor.field = fieldToggle(app.editor.field);
 						break;
 					case "variable-name":
@@ -767,6 +871,10 @@ function deleteNode(app: App): void {
 	if (selected === undefined) {
 		return;
 	}
+	if (app.liveEditing() && app.nodeStarted(selected)) {
+		app.setStatus(`live edit: cannot delete started node ${selected}`);
+		return;
+	}
 	const posIndex = app.tree.nodes.findIndex((n) => n.id === selected);
 	const pos = posIndex >= 0 ? posIndex : undefined;
 	app.recordUndo();
@@ -778,6 +886,7 @@ function deleteNode(app: App): void {
 		app.selected = app.tree.nodes[0]?.id;
 	}
 	pruneRuntimeState(app);
+	app.syncLiveRunTree();
 	app.setStatus(`deleted node ${selected}`);
 }
 
@@ -804,10 +913,18 @@ function deleteChildren(app: App): void {
 		app.setStatus("no children to delete");
 		return;
 	}
+	if (app.liveEditing()) {
+		const started = descendants.find((id) => app.nodeStarted(id));
+		if (started !== undefined) {
+			app.setStatus(`live edit: cannot delete started descendant ${started}`);
+			return;
+		}
+	}
 	const count = descendants.length;
 	app.recordUndo();
 	app.tree.deleteNodes(descendants);
 	pruneRuntimeState(app);
+	app.syncLiveRunTree();
 	app.setStatus(`deleted ${count} children`);
 }
 
@@ -860,6 +977,26 @@ function popBlocker(app: App): void {
 	app.setStatus(`removed blocker ${blocker}`);
 }
 
+function copyPrompt(app: App): void {
+	const node = app.selectedNode();
+	if (node === undefined) {
+		app.setStatus("nothing to copy");
+		return;
+	}
+	const text = editableFieldValue(node, "prompt");
+	if (text === "") {
+		app.setStatus("nothing to copy");
+		return;
+	}
+	try {
+		const encoded = Buffer.from(text, "utf8").toString("base64");
+		process.stdout.write(`\u001b]52;c;${encoded}\u0007`);
+		app.setStatus("copied prompt to clipboard");
+	} catch (error) {
+		app.setStatus(`clipboard unavailable: ${errorText(error)}; use select mode (c)`);
+	}
+}
+
 // --- field editing ---------------------------------------------------------
 
 export function enterInsert(app: App): void {
@@ -882,7 +1019,8 @@ function loadEditorBuffer(app: App): boolean {
 	let value: string;
 	switch (field) {
 		case "prompt":
-		case "title": {
+		case "title":
+		case "review-instructions": {
 			const node = app.selectedNode();
 			if (node === undefined) {
 				return false;
@@ -914,10 +1052,16 @@ function loadEditorBuffer(app: App): boolean {
 }
 
 function commitInsert(app: App): void {
-	if (saveEditorBuffer(app)) {
-		app.editor.mode = "normal";
-		app.syncLiveRunTree();
-	}
+	commitActiveEdit(app);
+}
+
+/** Commit an in-progress field before changing selection or opening a menu. */
+export function commitActiveEdit(app: App): boolean {
+	if (app.editor.mode !== "insert") return true;
+	if (!saveEditorBuffer(app)) return false;
+	app.editor.mode = "normal";
+	app.syncLiveRunTree();
+	return true;
 }
 
 function switchInsertField(app: App): void {
@@ -977,6 +1121,23 @@ function saveEditorBuffer(app: App): boolean {
 			const target = selectedNodeMut(app);
 			if (target !== undefined) {
 				target.title = titleValue(buffer);
+			}
+			break;
+		}
+		case "review-instructions": {
+			if (app.liveEditing() && !app.selectedNodeLiveEditable()) {
+				app.setStatus("live edit: selected node already started");
+				return false;
+			}
+			const node = app.selectedNode();
+			if (node === undefined || node.blockType !== "prompt") return true;
+			const instructions = nonEmptyField(buffer);
+			if (node.review?.instructions === instructions) return true;
+			app.recordUndo();
+			const target = selectedNodeMut(app);
+			if (target !== undefined) {
+				const review = target.review ?? { maxRetries: DEFAULT_MAX_RETRIES };
+				target.review = { ...review, instructions };
 			}
 			break;
 		}
@@ -1061,6 +1222,8 @@ export function editableFieldValue(node: Node, field: Field): string {
 					return node.prompt;
 			}
 			break;
+		case "review-instructions":
+			return node.blockType === "prompt" ? (node.review?.instructions ?? "") : "";
 		case "variable-name":
 		case "variable-prompt":
 			return "";
@@ -1157,6 +1320,8 @@ function moveVariableSelection(app: App, delta: number): void {
 	const current = app.selectedVariable ?? 0;
 	const next = Math.min(Math.max(current + delta, 0), len - 1);
 	app.selectedVariable = next;
+	app.detailScroll = 0;
+	app.scrollSelectedVariableIntoView();
 	if (fieldIsVariable(app.editor.field)) {
 		app.editor.field = "variable-prompt";
 	}
@@ -1511,12 +1676,12 @@ function isWordChar(ch: string): boolean {
 
 // --- blocker picker --------------------------------------------------------
 
-function openPicker(app: App): void {
+function openPicker(app: App, kind: "blocker" | "remove-blocker" = "blocker"): void {
 	if (app.selected === undefined) {
 		return;
 	}
 	app.editor.picker = {
-		kind: { kind: "blocker" },
+		kind: { kind },
 		query: "",
 		matches: [],
 		index: 0,
@@ -1532,8 +1697,18 @@ function refreshMatches(app: App): void {
 	const kind = app.editor.picker?.kind ?? { kind: "blocker" as const };
 	const query = app.editor.picker?.query.toLowerCase() ?? "";
 
-	const matches: PickerItem[] =
-		kind.kind === "blocker" ? blockerMatches(app, selected, query) : variableMatches(app, query);
+	let matches: PickerItem[];
+	switch (kind.kind) {
+		case "blocker":
+			matches = blockerMatches(app, selected, query);
+			break;
+		case "remove-blocker":
+			matches = removableBlockerMatches(app, selected, query);
+			break;
+		case "variable":
+			matches = variableMatches(app, query);
+			break;
+	}
 
 	const picker = app.editor.picker;
 	if (picker !== undefined) {
@@ -1562,9 +1737,18 @@ function confirmPicker(app: App): void {
 		return;
 	}
 	const blocker = item.blocker;
+	if (picker.kind.kind === "remove-blocker") {
+		app.recordUndo();
+		app.tree.removeBlocker(selected, blocker);
+		app.syncLiveRunTree();
+		app.setStatus(`removed blocker ${blocker}`);
+		app.editor.picker = undefined;
+		return;
+	}
 	app.recordUndo();
 	try {
 		app.tree.addBlocker(selected, blocker);
+		app.syncLiveRunTree();
 		app.setStatus(`blocked ${selected} by ${blocker}`);
 	} catch (error) {
 		app.setStatus(errorText(error));
@@ -1592,6 +1776,17 @@ function blockerMatches(app: App, selected: NodeId, query: string): PickerItem[]
 		}
 	}
 	return matches;
+}
+
+function removableBlockerMatches(app: App, selected: NodeId, query: string): PickerItem[] {
+	return (app.tree.get(selected)?.blockers ?? [])
+		.filter((blocker) => {
+			if (query === "") return true;
+			if (blocker.toLowerCase().includes(query)) return true;
+			const node = blocker === ALL_BLOCKER ? undefined : app.tree.get(blocker);
+			return node?.title?.toLowerCase().includes(query) ?? false;
+		})
+		.map((blocker) => ({ kind: "blocker" as const, blocker }));
 }
 
 function variableMatches(app: App, query: string): PickerItem[] {

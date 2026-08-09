@@ -35,14 +35,14 @@ import {
 	styleEq,
 } from "./components/canvas.ts";
 import { Pane } from "./components/pane.tsx";
+import { actionLabel } from "./editor.ts";
 import * as graph from "./graph.ts";
 import type { Rect } from "./graph.ts";
+import { contextMenuArea, contextMenuInner } from "./mouse.ts";
 import { ReviewScreen } from "./review/index.ts";
 import { footerText } from "./shortcuts.ts";
 import { fieldIsVariable, type App, type Field, type LineKind } from "./store.ts";
-
-/** Background of the status, steer, and select-hint bars. */
-const BAR_BG = "#303030";
+import { modeBarBackground } from "./theme.ts";
 
 export function Screen({ app }: { app: App }): React.JSX.Element {
 	const area = app.viewport();
@@ -68,20 +68,38 @@ export function Screen({ app }: { app: App }): React.JSX.Element {
 
 	const areas = graph.screenLayout(area, app.tree.variables.length);
 	return (
-		<Box flexDirection="column" width={area.width} height={area.height}>
-			<Box flexDirection="row" height={areas.graph.height}>
-				<GraphPane app={app} rect={areas.graph} />
-				<Box flexDirection="column" width={areas.side.width}>
-					{app.mode === "editor" ? (
-						<DetailPane app={app} rect={areas.side} />
-					) : (
-						<>
-							<DetailPane app={app} rect={areas.runnerDetail} />
-							<TranscriptPane app={app} rect={areas.transcript} />
-						</>
-					)}
-					<VariablesPane app={app} rect={areas.variables} />
-				</Box>
+		<Box
+			position="relative"
+			flexDirection="column"
+			width={area.width}
+			height={area.height}
+		>
+			<Box flexDirection="row" height={areas.workspace.height}>
+				<Pane
+					width={areas.workspace.width}
+					height={areas.workspace.height}
+					title={graphTitle(app)}
+				>
+					<Box
+						flexDirection="row"
+						width={Math.max(0, areas.workspace.width - 2)}
+						height={Math.max(0, areas.workspace.height - 2)}
+					>
+						<GraphPane app={app} rect={areas.graph} />
+						<Box flexDirection="column" width={areas.side.width}>
+							{app.mode === "editor" ? (
+								<DetailPane app={app} rect={areas.side} />
+							) : (
+								<>
+									<DetailPane app={app} rect={areas.runnerDetail} />
+									<TranscriptPane app={app} rect={areas.transcript} />
+								</>
+							)}
+							<VariablesPane app={app} rect={areas.variables} />
+						</Box>
+					</Box>
+				</Pane>
+				<AssistantPane app={app} rect={areas.assistant} />
 			</Box>
 			{app.steer !== undefined ? (
 				<SteerInput buffer={app.steer} width={area.width} />
@@ -89,8 +107,195 @@ export function Screen({ app }: { app: App }): React.JSX.Element {
 				<Footer app={app} width={area.width} />
 			)}
 			<StatusLine app={app} width={area.width} />
+			{app.contextMenu !== undefined ? <ContextMenuOverlay app={app} area={area} /> : null}
 		</Box>
 	);
+}
+
+function ContextMenuOverlay({ app, area }: { app: App; area: Rect }): React.JSX.Element {
+	const menu = app.contextMenu;
+	if (menu === undefined) return <Box />;
+	const rect = contextMenuArea(area, menu.anchor, menu.items.length);
+	const inner = contextMenuInner(area, menu.anchor, menu.items.length);
+	const visible = menu.items.slice(menu.scroll, menu.scroll + inner.height);
+	return (
+		<Box
+			position="absolute"
+			left={rect.x - area.x}
+			top={rect.y - area.y}
+			width={rect.width}
+			height={rect.height}
+			backgroundColor="black"
+		>
+			<Pane width={rect.width} height={rect.height} title=" node actions " borderColor="cyan">
+				{stackedLines(
+					visible.map((action, offset) => {
+						const selected = menu.scroll + offset === menu.index;
+						return (
+							<Text
+								key={action}
+								color={selected ? "black" : "white"}
+								backgroundColor={selected ? "cyan" : "black"}
+							>
+								{padLine(clipText(actionLabel(action), inner.width), inner.width)}
+							</Text>
+						);
+					}),
+				)}
+			</Pane>
+		</Box>
+	);
+}
+
+// --- assistant pane ---------------------------------------------------------
+
+function AssistantPane({ app, rect }: { app: App; rect: Rect }): React.JSX.Element {
+	const assistant = app.assistant;
+	const innerWidth = Math.max(1, rect.width - 2);
+	const innerHeight = Math.max(1, rect.height - 2);
+	const path = compactLoopPath(app.activeLoopPath());
+	const contentWidth = Math.max(1, innerWidth - 2);
+	// Composer borders + horizontal padding consume four cells; the prompt
+	// marker consumes two more. Wrap against the actual remaining text width.
+	const inputTextWidth = Math.max(1, innerWidth - 6);
+	const inputVisual = visualRows(assistant.input, inputTextWidth).slice(-3);
+	const inputBoxHeight = Math.min(5, Math.max(3, inputVisual.length + 2));
+	const headerHeight = Math.min(3, innerHeight);
+	const hintHeight = innerHeight - headerHeight - inputBoxHeight >= 1 ? 1 : 0;
+	const transcriptHeight = Math.max(0, innerHeight - headerHeight - inputBoxHeight - hintHeight);
+
+	const rows: Array<{
+		text: string;
+		kind: typeof assistant.lines[number]["kind"];
+	}> = [];
+	for (const line of assistant.lines) {
+		if (line.text.trim() === "") continue;
+		const prefix =
+			line.kind === "user"
+				? "You  "
+				: line.kind === "assistant"
+					? "✦  "
+					: line.kind === "tool"
+						? "↳  "
+						: "   ";
+		const continuation = " ".repeat([...prefix].length);
+		for (const [index, row] of visualRows(line.text || " ", Math.max(1, contentWidth - 4)).entries()) {
+			rows.push({ text: `${index === 0 ? prefix : continuation}${row}`, kind: line.kind });
+		}
+	}
+	assistant.setScrollLimit(Math.max(0, rows.length - transcriptHeight));
+	const end = Math.max(0, rows.length - assistant.scroll);
+	const visible = rows.slice(Math.max(0, end - transcriptHeight), end);
+	while (visible.length < transcriptHeight) visible.unshift({ text: "", kind: "system" });
+	const title = "✦ looper";
+	const state = `● ${assistant.status}`;
+	const headerGap = " ".repeat(Math.max(1, innerWidth - title.length - state.length - 2));
+	const composerBorder = assistant.focused ? "cyan" : "#475569";
+	return (
+		<Box
+			flexDirection="column"
+			width={rect.width}
+			height={rect.height}
+			borderStyle="round"
+			borderColor={assistant.focused ? "cyan" : "magenta"}
+			borderDimColor={!assistant.focused}
+			overflow="hidden"
+		>
+			<Box flexDirection="column" height={headerHeight} paddingX={1}>
+				<Text wrap="truncate">
+					<Text color="magenta" bold>
+						{title}
+					</Text>
+					<Text>{headerGap}</Text>
+					<Text color={assistantStatusColor(assistant.status)}>{state}</Text>
+				</Text>
+				<Text color="gray" dimColor wrap="truncate">
+					{clipText(`${assistant.modelLabel} · ${path}`, Math.max(1, innerWidth - 2))}
+				</Text>
+				<Text color="#4c3b70">{"─".repeat(Math.max(0, innerWidth - 2))}</Text>
+			</Box>
+			<Box
+				flexDirection="column"
+				height={transcriptHeight}
+				paddingX={1}
+				overflow="hidden"
+			>
+				{stackedLines(
+					visible.map((row, index) => (
+					<Text
+						key={`line-${index}`}
+						color={assistantColor(row.kind)}
+						dimColor={row.kind === "system" || row.kind === "tool"}
+					>
+						{padLine(clipText(row.text, contentWidth), contentWidth)}
+					</Text>
+					)),
+				)}
+			</Box>
+			<Box
+				flexDirection="column"
+				width={innerWidth}
+				height={inputBoxHeight}
+				borderStyle="round"
+				borderColor={composerBorder}
+				overflow="hidden"
+				paddingX={1}
+			>
+				{assistant.input === "" ? (
+					<Text color={assistant.focused ? "white" : "gray"} dimColor={!assistant.focused}>
+						{assistant.focused ? "› " : "Message this loop…"}
+						{assistant.focused ? <Text color="cyan">▌</Text> : null}
+					</Text>
+				) : (
+					stackedLines(
+						inputVisual.map((row, index) => (
+							<Text key={`input-${index}`} color="white">
+								{index === 0 ? "› " : "  "}
+								{row}
+								{index === inputVisual.length - 1 && assistant.focused ? (
+									<Text color="cyan">▌</Text>
+								) : null}
+							</Text>
+						)),
+					)
+				)}
+			</Box>
+			{hintHeight > 0 ? (
+				<Text color="#64748b" dimColor wrap="truncate">
+					{assistant.focused
+						? clipText(" ↵ send · ⇧↵ line · esc close", innerWidth)
+						: clipText(" click to write · A focus", innerWidth)}
+					</Text>
+			) : null}
+		</Box>
+	);
+}
+
+function compactLoopPath(path: string | undefined): string {
+	if (path === undefined) return "unsaved loop";
+	const parts = path.split(/[\\/]/u).filter((part) => part !== "");
+	return parts.slice(-2).join("/") || path;
+}
+
+function assistantStatusColor(status: string): string {
+	if (status === "error") return "red";
+	if (status === "ready") return "green";
+	return "yellow";
+}
+
+function assistantColor(kind: App["assistant"]["lines"][number]["kind"]): string | undefined {
+	switch (kind) {
+		case "user":
+			return "cyan";
+		case "tool":
+			return "yellow";
+		case "error":
+			return "red";
+		case "assistant":
+			return "white";
+		case "system":
+			return "gray";
+	}
 }
 
 /** Pad a bar line to the full width so its background paints edge to edge. */
@@ -122,7 +327,7 @@ function SteerInput({ buffer, width }: { buffer: string; width: number }): React
 	const pad = " ".repeat(Math.max(0, width - 9 - [...body].length - 1));
 	return (
 		<Box width={width} height={1}>
-			<Text wrap="truncate" backgroundColor={BAR_BG}>
+			<Text wrap="truncate" backgroundColor={modeBarBackground("runner")}>
 				<Text color="black" backgroundColor="cyan" bold>
 					{" steer ▶ "}
 				</Text>
@@ -156,7 +361,11 @@ function SelectView({ app, area }: { app: App; area: Rect }): React.JSX.Element 
 				))}
 			</Box>
 			<Box width={area.width} height={1}>
-				<Text wrap="truncate" backgroundColor={BAR_BG} color="white">
+				<Text
+					wrap="truncate"
+					backgroundColor={modeBarBackground(app.mode)}
+					color="white"
+				>
 					{padLine(footerText(app, area.width), area.width)}
 				</Text>
 			</Box>
@@ -167,19 +376,18 @@ function SelectView({ app, area }: { app: App; area: Rect }): React.JSX.Element 
 // --- graph pane ----------------------------------------------------------------
 
 function GraphPane({ app, rect }: { app: App; rect: Rect }): React.JSX.Element {
-	const title = graphTitle(app);
 	const layout = app.tree.layout();
-	const inner = graph.innerRect(rect);
+	const inner = rect;
 
 	if (layout.cols === 0) {
 		return (
-			<Pane width={rect.width} height={rect.height} title={title}>
+			<Box width={rect.width} height={rect.height} flexDirection="column" overflow="hidden">
 				<Text color="gray">{"empty graph\n\npress `aa` to add a node"}</Text>
-			</Pane>
+			</Box>
 		);
 	}
 	if (inner.width === 0 || inner.height === 0) {
-		return <Pane width={rect.width} height={rect.height} title={title} />;
+		return <Box width={rect.width} height={rect.height} />;
 	}
 
 	// Cards are laid out on a virtual canvas (anchored at 0,0); we render the
@@ -218,11 +426,11 @@ function GraphPane({ app, rect }: { app: App; rect: Rect }): React.JSX.Element {
 	stampScrollHints(window, inner, scroll, content);
 
 	return (
-		<Pane width={rect.width} height={rect.height} title={title}>
+		<Box width={rect.width} height={rect.height} flexDirection="column" overflow="hidden">
 			{window.map((row, i) => (
 				<CanvasRow key={i} row={row} />
 			))}
-		</Pane>
+		</Box>
 	);
 }
 
@@ -427,12 +635,11 @@ function NodeDetail({
 }): React.JSX.Element {
 	const node = app.selectedNode();
 	if (node === undefined) {
+		app.setDetailScrollLimit(0);
 		return <Text color="gray">no node selected</Text>;
 	}
 
 	const editing = app.editor.mode === "insert";
-	const agent =
-		node.agent !== undefined ? node.agent : `inherit (${app.effectiveAgent(node)})`;
 	const blockers = node.blockers.length === 0 ? "none" : node.blockers.join(", ");
 	const review =
 		node.review !== undefined ? `max ${node.review.maxRetries} retries` : "none";
@@ -443,11 +650,43 @@ function NodeDetail({
 		kv("blockers", blockers),
 	];
 	switch (node.blockType) {
-		case "prompt":
+		case "prompt": {
+			const kind = app.effectiveAgent(node);
+			const agent = node.agent !== undefined ? kind : `inherit (${kind})`;
 			metadata.push(kv("agent", agent));
+			metadata.push(kv("model", app.tree.agentConfigs[kind].model ?? "CLI default"));
+			switch (kind) {
+				case "codex": {
+					const config = app.tree.agentConfigs.codex;
+					metadata.push(kv("effort", config.effort ?? "CLI default"));
+					metadata.push(kv("fast", config.fast ? "on" : "off"));
+					break;
+				}
+				case "cursor":
+					metadata.push(kv("effort", "unsupported"));
+					metadata.push(kv("fast", "unsupported"));
+					break;
+				case "claude": {
+					const config = app.tree.agentConfigs.claude;
+					metadata.push(kv("effort", config.effort ?? "CLI default"));
+					metadata.push(kv("fast", "unsupported"));
+					metadata.push(
+						kv(
+							"fallbacks",
+							config.fallbackModels.length === 0
+								? "none"
+								: config.fallbackModels.join(", "),
+						),
+					);
+					break;
+				}
+			}
+			metadata.push(kv("sandbox", app.tree.sandbox));
+			metadata.push(kv("worktrees", app.tree.worktrees ? "on" : "off"));
 			metadata.push(kv("engagement", engagementLabel(node.engagement)));
 			metadata.push(kv("review", review));
 			break;
+		}
 		case "goto":
 			if (node.gotoTarget !== undefined) {
 				metadata.push(kv("goto", node.gotoTarget));
@@ -497,7 +736,11 @@ function NodeDetail({
 	}
 
 	const title = fieldText(app, node, "title", editing);
-	const prompt = fieldText(app, node, "prompt", editing);
+	const promptField: Field =
+		app.editor.field === "review-instructions" && node.blockType === "prompt"
+			? "review-instructions"
+			: "prompt";
+	const prompt = fieldText(app, node, promptField, editing);
 	const titleHeight = sectionHeight(title.plain, 5);
 	const metadataHeight = Math.min(
 		metadata.length,
@@ -514,17 +757,23 @@ function NodeDetail({
 				app={app}
 				field="title"
 				label="title"
-				content={title.rendered}
+				text={title}
 				width={innerWidth}
 				height={titleHeight}
 			/>
 			<FieldSection
 				app={app}
-				field="prompt"
-				label={promptFieldLabel(node)}
-				content={prompt.rendered}
+				field={promptField}
+				label={
+					promptField === "review-instructions"
+						? "review instructions"
+						: promptFieldLabel(node)
+				}
+				text={prompt}
 				width={innerWidth}
 				height={promptHeight}
+				scroll={app.detailScroll}
+				reportScrollLimit
 			/>
 		</>
 	);
@@ -541,6 +790,7 @@ function VariableDetail({
 }): React.JSX.Element {
 	const variable = app.selectedVariableRef();
 	if (variable === undefined) {
+		app.setDetailScrollLimit(0);
 		return <Text color="gray">no variable selected</Text>;
 	}
 
@@ -568,7 +818,7 @@ function VariableDetail({
 				app={app}
 				field="variable-name"
 				label="variable name"
-				content={name.rendered}
+				text={name}
 				width={innerWidth}
 				height={nameHeight}
 			/>
@@ -576,9 +826,11 @@ function VariableDetail({
 				app={app}
 				field="variable-prompt"
 				label="variable prompt"
-				content={prompt.rendered}
+				text={prompt}
 				width={innerWidth}
 				height={promptHeight}
+				scroll={app.detailScroll}
+				reportScrollLimit
 			/>
 		</>
 	);
@@ -586,14 +838,14 @@ function VariableDetail({
 
 interface FieldText {
 	plain: string;
-	rendered: React.ReactNode;
+	cursor?: number;
 }
 
 function fieldText(app: App, node: Node, field: Field, editing: boolean): FieldText {
 	if (editing && app.editor.field === field) {
 		return {
 			plain: app.editor.buffer,
-			rendered: textWithBlockCursor(app.editor.buffer, app.editor.cursor),
+			cursor: app.editor.cursor,
 		};
 	}
 
@@ -601,6 +853,9 @@ function fieldText(app: App, node: Node, field: Field, editing: boolean): FieldT
 	switch (field) {
 		case "title":
 			plain = node.title ?? "";
+			break;
+		case "review-instructions":
+			plain = node.blockType === "prompt" ? (node.review?.instructions ?? "") : "";
 			break;
 		case "prompt":
 			switch (node.blockType) {
@@ -620,7 +875,7 @@ function fieldText(app: App, node: Node, field: Field, editing: boolean): FieldT
 		case "variable-prompt":
 			throw new Error("node detail cannot render variable fields");
 	}
-	return { plain, rendered: <Text>{plain}</Text> };
+	return { plain };
 }
 
 function variableFieldText(
@@ -632,7 +887,7 @@ function variableFieldText(
 	if (editing && app.editor.field === field) {
 		return {
 			plain: app.editor.buffer,
-			rendered: textWithBlockCursor(app.editor.buffer, app.editor.cursor),
+			cursor: app.editor.cursor,
 		};
 	}
 
@@ -646,9 +901,10 @@ function variableFieldText(
 			break;
 		case "prompt":
 		case "title":
+		case "review-instructions":
 			throw new Error("variable detail cannot render node fields");
 	}
-	return { plain, rendered: <Text>{plain}</Text> };
+	return { plain };
 }
 
 function promptFieldLabel(node: Node): string {
@@ -676,18 +932,29 @@ function FieldSection({
 	app,
 	field,
 	label,
-	content,
+	text,
 	width,
 	height,
+	scroll = 0,
+	reportScrollLimit = false,
 }: {
 	app: App;
 	field: Field;
 	label: string;
-	content: React.ReactNode;
+	text: FieldText;
 	width: number;
 	height: number;
+	scroll?: number;
+	reportScrollLimit?: boolean;
 }): React.JSX.Element {
 	const active = app.mode === "editor" && app.editor.field === field;
+	const contentWidth = Math.max(1, width - 2);
+	const visibleHeight = Math.max(0, height - 2);
+	const rows = fieldVisualRows(text.plain, contentWidth);
+	const limit = Math.max(0, rows.length - visibleHeight);
+	if (reportScrollLimit) app.setDetailScrollLimit(limit);
+	const offset = Math.min(scroll, limit);
+	const visible = rows.slice(offset, offset + visibleHeight);
 	return (
 		<Pane
 			width={width}
@@ -696,16 +963,64 @@ function FieldSection({
 			borderColor={active ? "cyan" : "gray"}
 			borderBold={active}
 		>
-			{content}
+			{stackedLines(
+				visible.map((row) =>
+					text.cursor !== undefined && fieldRowHasCursor(row, text.cursor) ? (
+						textRowWithBlockCursor(row, text.cursor)
+					) : (
+						<Text>{row.text === "" ? " " : row.text}</Text>
+					),
+				),
+			)}
 		</Pane>
 	);
 }
 
-/** The editor buffer with a block cursor over the character at `cursor`. */
-function textWithBlockCursor(text: string, cursor: number): React.ReactNode {
-	const at = cursorBoundary(text, cursor);
-	const before = text.slice(0, at);
-	const rest = text.slice(at);
+interface FieldVisualRow {
+	text: string;
+	start: number;
+	end: number;
+	/** True at a logical line end; wrapped boundaries belong to the next row. */
+	lineEnd: boolean;
+}
+
+function fieldVisualRows(text: string, width: number): FieldVisualRow[] {
+	const effective = Math.max(1, width);
+	const rows: FieldVisualRow[] = [];
+	let lineStart = 0;
+	const logicalLines = text.split("\n");
+	for (const [lineIndex, line] of logicalLines.entries()) {
+		const chars = [...line];
+		if (chars.length === 0) {
+			rows.push({ text: "", start: lineStart, end: lineStart, lineEnd: true });
+		} else {
+			let utf16Offset = 0;
+			for (let index = 0; index < chars.length; index += effective) {
+				const chunk = chars.slice(index, index + effective).join("");
+				const start = lineStart + utf16Offset;
+				utf16Offset += chunk.length;
+				rows.push({
+					text: chunk,
+					start,
+					end: lineStart + utf16Offset,
+					lineEnd: index + effective >= chars.length,
+				});
+			}
+		}
+		lineStart += line.length + (lineIndex < logicalLines.length - 1 ? 1 : 0);
+	}
+	return rows;
+}
+
+function fieldRowHasCursor(row: FieldVisualRow, cursor: number): boolean {
+	return cursor >= row.start && (cursor < row.end || (row.lineEnd && cursor === row.end));
+}
+
+/** One wrapped editor row with a block cursor over the active character. */
+function textRowWithBlockCursor(row: FieldVisualRow, cursor: number): React.ReactNode {
+	const relative = cursorBoundary(row.text, cursor - row.start);
+	const before = row.text.slice(0, relative);
+	const rest = row.text.slice(relative);
 
 	let cursorChar: string;
 	let after: string;
@@ -746,13 +1061,17 @@ function kv(key: string, value: string): React.ReactNode {
 
 function VariablesPane({ app, rect }: { app: App; rect: Rect }): React.JSX.Element {
 	const innerWidth = Math.max(0, rect.width - 2);
+	const innerHeight = Math.max(0, rect.height - 2);
+	const maxScroll = Math.max(0, app.tree.variables.length - innerHeight);
+	const start = Math.min(app.variablesScroll, maxScroll);
 	return (
 		<Pane width={rect.width} height={rect.height} title=" variables ">
 			{app.tree.variables.length === 0 ? (
 				<Text color="gray">no variables defined</Text>
 			) : (
 				stackedLines(
-					app.tree.variables.map((variable, index) => {
+					app.tree.variables.slice(start, start + innerHeight).map((variable, offset) => {
+						const index = start + offset;
 						const evaluation = app.runView.variables.get(variable.name);
 						const [status, statusColor] = variableStatus(evaluation);
 						const detail = variableDetail(evaluation, variable.prompt, innerWidth);
@@ -876,9 +1195,9 @@ function transcriptTitle(app: App): string {
 		return " output ";
 	}
 	if (app.transcriptScroll === 0) {
-		return " output · live ";
+		return " output · live · click to select ";
 	}
-	return ` output · ${app.transcriptScroll} lines up `;
+	return ` output · ${app.transcriptScroll} lines up · click to select `;
 }
 
 function kindColor(kind: LineKind): string | undefined {
@@ -901,8 +1220,8 @@ function kindColor(kind: LineKind): string | undefined {
 function Footer({ app, width }: { app: App; width: number }): React.JSX.Element {
 	return (
 		<Box width={width} height={1}>
-			<Text wrap="truncate" color="gray">
-				{footerText(app, width)}
+			<Text wrap="truncate" color="white" backgroundColor={modeBarBackground(app.mode)}>
+				{padLine(footerText(app, width), width)}
 			</Text>
 		</Box>
 	);
@@ -924,7 +1243,7 @@ function StatusLine({ app, width }: { app: App; width: number }): React.JSX.Elem
 	const text = ` ${mode}  node ${selected}  ·  ${app.status}${runStatus}`;
 	return (
 		<Box width={width} height={1}>
-			<Text wrap="truncate" backgroundColor={BAR_BG} color="white">
+			<Text wrap="truncate" backgroundColor={modeBarBackground(app.mode)} color="white">
 				{padLine(text, width)}
 			</Text>
 		</Box>
@@ -1033,10 +1352,18 @@ function PickerOverlay({ app, area }: { app: App; area: Rect }): React.JSX.Eleme
 	if (picker === undefined) {
 		return <Box />;
 	}
-	const title =
-		picker.kind.kind === "blocker"
-			? ` add blocker: ${picker.query} `
-			: ` complete variable: %${picker.query} `;
+	let title: string;
+	switch (picker.kind.kind) {
+		case "blocker":
+			title = ` add blocker: ${picker.query} `;
+			break;
+		case "remove-blocker":
+			title = ` remove blocker: ${picker.query} `;
+			break;
+		case "variable":
+			title = ` complete variable: %${picker.query} `;
+			break;
+	}
 	const innerWidth = Math.max(0, centeredRect(50, 60, area).width - 2);
 
 	const items = picker.matches.map((item, i) => {

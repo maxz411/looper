@@ -45,17 +45,35 @@ describe("cli", () => {
 	});
 
 	test("model/effort overrides land on the default agent", () => {
-		const cli = parseCli(["--model", "gpt-5.4", "--effort", "high"]) as Cli;
+		const cli = parseCli(["--model", "gpt-5.4", "--effort", "high", "--fast"]) as Cli;
 		const tree = new Tree();
 		applyCliAgentConfig(cli, tree, "codex");
 		expect(tree.agentConfigs.codex.model).toBe("gpt-5.4");
 		expect(tree.agentConfigs.codex.effort).toBe("high");
+		expect(tree.agentConfigs.codex.fast).toBe(true);
+	});
+
+	test("Fast mode can be disabled or targeted at Codex explicitly", () => {
+		const tree = new Tree();
+		tree.agentConfigs.codex.fast = true;
+		applyCliAgentConfig(parseCli(["--no-fast"]) as Cli, tree, "codex");
+		expect(tree.agentConfigs.codex.fast).toBe(false);
+
+		applyCliAgentConfig(parseCli(["--codex-fast"]) as Cli, tree, "claude");
+		expect(tree.agentConfigs.codex.fast).toBe(true);
 	});
 
 	test("effort override for cursor is rejected", () => {
 		const cli = parseCli(["--effort", "high"]) as Cli;
 		expect(() => applyCliAgentConfig(cli, new Tree(), "cursor")).toThrow(
 			/does not expose a documented startup effort flag/,
+		);
+	});
+
+	test("generic Fast mode rejects non-Codex defaults", () => {
+		const cli = parseCli(["--fast"]) as Cli;
+		expect(() => applyCliAgentConfig(cli, new Tree(), "claude")).toThrow(
+			/Fast mode is only supported by the Codex backend/,
 		);
 	});
 });

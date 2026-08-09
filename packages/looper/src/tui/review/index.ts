@@ -28,9 +28,16 @@ import {
 	type RgMatch,
 } from "../../review/index.ts";
 import { nextAgentKind } from "../../tree.ts";
+import { visualRows } from "../components/canvas.ts";
+import { rectContains } from "../graph.ts";
 import type { Key } from "../keys.ts";
 import type { App } from "../store.ts";
-import { reviewDiffArea, sideBySideRows, sideBySideTextWidth } from "./layout.ts";
+import {
+	reviewDiffArea,
+	reviewScreenLayout,
+	sideBySideRows,
+	sideBySideTextWidth,
+} from "./layout.ts";
 import { QuickSearchState } from "./quick-search.ts";
 import {
 	currentFilesFingerprint,
@@ -193,6 +200,37 @@ export function onPaste(app: App, text: string): void {
 	}
 }
 
+/** Route wheel input to the review pane beneath the pointer. */
+export function onMouseWheel(
+	app: App,
+	wheel: number,
+	x: number,
+	y: number,
+	horizontal: boolean,
+): void {
+	const state = reviewState(app);
+	const layout = reviewScreenLayout(app.viewport());
+	if (rectContains(layout.main, x, y)) {
+		if (state.quickSearch !== undefined) {
+			moveQuickSearchResult(app, wheel * 3);
+		} else if (horizontal) {
+			scrollDiffX(app, wheel * 4);
+		} else {
+			scrollDiff(app, wheel * 3);
+		}
+		return;
+	}
+	if (!rectContains(layout.right, x, y)) return;
+	if (horizontal) return;
+	if (state.rightPanel === "chat") {
+		scrollReviewChat(app, wheel * -3);
+	} else if (state.search.mode === "results") {
+		moveSearchResult(app, wheel * 3);
+	} else if (state.search.mode === "idle") {
+		selectRelativeFile(app, wheel * 3);
+	}
+}
+
 export function onEvent(app: App, event: ReviewEvent): void {
 	const state = reviewState(app);
 	switch (event.kind) {
@@ -282,12 +320,14 @@ export function onEvent(app: App, event: ReviewEvent): void {
 						role: "system",
 						text: "agent finished with failure status",
 					});
+					state.chat.scroll = 0;
 					app.setStatus("review chat failed; see chat panel");
 				} else {
 					app.setStatus("review chat ready");
 				}
 			} else {
 				state.chat.messages.push({ role: "system", text: event.result.error });
+				state.chat.scroll = 0;
 				app.setStatus(`review chat failed: ${event.result.error}`);
 			}
 			break;
@@ -1144,11 +1184,46 @@ function chatInputKey(app: App, key: Key): void {
 			}
 			return;
 		}
+		case "pageup":
+			scrollReviewChat(app, 8);
+			return;
+		case "pagedown":
+			scrollReviewChat(app, -8);
+			return;
 		default:
 			break;
 	}
 	if (key.char !== undefined && plainTextKey(key) && state.chat.input !== undefined) {
 		state.chat.input += key.char;
+	}
+}
+
+function scrollReviewChat(app: App, linesUp: number): void {
+	const state = reviewState(app);
+	const right = reviewScreenLayout(app.viewport()).right;
+	const innerWidth = Math.max(1, right.width - 2);
+	const innerHeight = Math.max(0, right.height - 2);
+	const inputHeight = Math.min(3, innerHeight);
+	const messagesHeight = Math.max(0, innerHeight - inputHeight);
+	let rowCount = 0;
+	for (const message of state.chat.messages) {
+		rowCount += visualRows(
+			`${reviewChatRoleLabel(message.role)}: ${message.text}`,
+			innerWidth,
+		).length;
+	}
+	const limit = Math.max(0, rowCount - messagesHeight);
+	state.chat.scroll = Math.min(limit, Math.max(0, state.chat.scroll + linesUp));
+}
+
+function reviewChatRoleLabel(role: "user" | "assistant" | "system"): string {
+	switch (role) {
+		case "user":
+			return "you";
+		case "assistant":
+			return "agent";
+		case "system":
+			return "system";
 	}
 }
 
@@ -1183,6 +1258,7 @@ function submitChat(app: App): void {
 	});
 
 	state.chat.messages.push({ role: "user", text: userMessage });
+	state.chat.scroll = 0;
 	state.chat.running = true;
 
 	const cwd = app.tree.cwd;
@@ -1243,7 +1319,14 @@ function onAgentEvent(app: App, event: AgentEvent): void {
 		case "error":
 			chat.messages.push({ role: "system", text: event.text });
 			break;
+		case "input-request":
+			chat.messages.push({
+				role: "system",
+				text: `input required: ${event.request.questions.map((question) => question.prompt).join(" / ")}`,
+			});
+			break;
 	}
+	chat.scroll = 0;
 }
 
 function pushFinalMessageIfNew(app: App, finalMessage: string): void {
@@ -1257,6 +1340,7 @@ function pushFinalMessageIfNew(app: App, finalMessage: string): void {
 		last !== undefined && last.role === "assistant" && last.text.trim() === trimmed;
 	if (!alreadySeen) {
 		chat.messages.push({ role: "assistant", text: trimmed });
+		chat.scroll = 0;
 	}
 }
 

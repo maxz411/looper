@@ -1,0 +1,55 @@
+title = "Full application review and improvement"
+cwd = "/Users/max/code/looper"
+sandbox = "workspace-write"
+context_window = 200000
+inject_budget = 8000
+max_goto_iterations = 10
+agent = "codex"
+worktrees = true
+
+[[nodes]]
+id = "architecture_audit"
+title = "Audit architecture and maintainability"
+prompt = "Inspect the entire repository. Assess architecture, module boundaries, data flow, code quality, duplication, developer experience, and incomplete or fragile areas. Record concrete, prioritized improvement recommendations with affected files and rationale. Do not make changes."
+engagement = "share"
+
+[[nodes]]
+id = "product_audit"
+title = "Audit features and user flows"
+prompt = "Explore every user-facing feature and end-to-end workflow in the app, using the code and available tests. Identify broken, confusing, missing, or inconsistent behavior and opportunities that materially improve the product. Record prioritized, actionable findings. Do not make changes."
+engagement = "share"
+
+[[nodes]]
+id = "quality_audit"
+title = "Audit UI, quality, and risk"
+prompt = "Review the repository comprehensively for UI/UX and accessibility issues, test gaps, performance concerns, error handling, security risks, and reliability problems. Record concrete, prioritized fixes, including validation steps. Do not make changes."
+engagement = "share"
+
+[[nodes]]
+id = "improvement_plan"
+blockers = [ "architecture_audit", "product_audit", "quality_audit" ]
+title = "Create an improvement plan"
+prompt = "Synthesize the three audit reports into one practical implementation plan. Reinspect relevant code as needed. Prioritize high-impact, low-risk improvements that can be delivered coherently in this pass; include acceptance criteria and a validation plan. Avoid speculative rewrites."
+engagement = "share"
+
+[[nodes]]
+id = "implement"
+blockers = [ "improvement_plan" ]
+title = "Implement prioritized improvements"
+prompt = "Implement the prioritized improvement plan across the app. Make focused, production-quality changes that improve real user experience, correctness, accessibility, maintainability, and reliability. Preserve existing behavior unless deliberately fixing it. Add or update tests where useful, and keep changes cohesive."
+engagement = "share"
+
+[[nodes]]
+id = "validate"
+blockers = [ "implement" ]
+title = "Validate and fix regressions"
+prompt = "Review the implementation, run the relevant test suite, type checks, linting, build, and targeted manual checks where available. Diagnose and fix any failures or regressions caused by the changes. Ensure the app remains coherent across its user flows."
+engagement = "share"
+
+[[nodes]]
+id = "final_review"
+blockers = [ "validate" ]
+title = "Final quality review"
+prompt = "Perform a final review of the completed changes against the improvement plan and repository conventions. Address any remaining small, high-confidence issues, confirm validation results, and summarize the improvements and any important follow-up work."
+engagement = "share"
+

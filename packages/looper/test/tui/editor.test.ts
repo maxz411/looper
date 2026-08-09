@@ -5,7 +5,13 @@ import { describe, expect, test } from "bun:test";
 import type { Command } from "../../src/run.ts";
 import { newNode, Tree } from "../../src/tree.ts";
 import { Channel } from "../../src/util/channel.ts";
-import { enterInsert, onKey, paste } from "../../src/tui/editor.ts";
+import {
+	commitActiveEdit,
+	enterInsert,
+	executeAction,
+	onKey,
+	paste,
+} from "../../src/tui/editor.ts";
 import type { Key } from "../../src/tui/keys.ts";
 import * as review from "../../src/tui/review/index.ts";
 import { App } from "../../src/tui/store.ts";
@@ -27,8 +33,11 @@ function newApp(tree: Tree): App {
 	app.setHandlers({
 		editorOnKey: onKey,
 		editorPaste: paste,
+		editorCommitActiveEdit: commitActiveEdit,
+		editorExecuteAction: executeAction,
 		reviewOnKey: review.onKey,
 		reviewOnPaste: review.onPaste,
+		reviewOnMouseWheel: review.onMouseWheel,
 	});
 	return app;
 }
@@ -376,6 +385,35 @@ describe("live-edit guards", () => {
 		expect(app.tree.nodes.length).toBe(1);
 		expect(app.status).toBe("live edit: cannot insert a parent before started node 1");
 		expect(commands.tryReceive()).toBeUndefined();
+	});
+});
+
+describe("runner controls", () => {
+	test("R asks the live engine to start the selected node from its current position", () => {
+		const app = appWithNode(undefined, "do work");
+		const commands = attachRun(app);
+		app.mode = "runner";
+
+		app.onKey(key("R"));
+
+		expect(commands.tryReceive()).toEqual({ kind: "start-node", id: "1" });
+		expect(app.status).toBe("starting node 1 from current position");
+	});
+
+	test("F toggles Fast mode and updates a live runner tree", () => {
+		const app = appWithNode(undefined, "do work");
+		const commands = attachRun(app);
+		app.mode = "runner";
+
+		app.onKey(key("F"));
+
+		expect(app.tree.agentConfigs.codex.fast).toBe(true);
+		const command = commands.tryReceive();
+		if (command?.kind !== "update-tree") {
+			throw new Error(`expected update-tree, got ${JSON.stringify(command)}`);
+		}
+		expect(command.tree.agentConfigs.codex.fast).toBe(true);
+		expect(app.status).toBe("Codex Fast mode on");
 	});
 });
 

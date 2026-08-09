@@ -2,7 +2,7 @@
 // pending nodes now have all their blockers completed and start them. That is the
 // entire scheduler — `ready()` then `start`.
 
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { compact, type CompactRequest } from "./agent/compact.ts";
@@ -21,8 +21,14 @@ import type {
 	TokenUsage,
 } from "./agent/types.ts";
 import { contextPct, emptyOutcome } from "./agent/types.ts";
+import { atomicWriteText } from "./multi-loop/persistence.ts";
+import type {
+	AgentInputRequestEvent,
+} from "./multi-loop/contracts.ts";
+import type { ResumeDispatch } from "./multi-loop/questions.ts";
 import { decideEngagement, type Upstream } from "./engagement.ts";
 import {
+	AGENT_KINDS,
 	Tree,
 	variableRefName,
 	variableTypeAccepts,
@@ -232,7 +238,7 @@ export class RunState {
 	}
 
 	async save(path: string): Promise<void> {
-		await writeFile(path, this.toJson());
+		await atomicWriteText(path, this.toJson());
 	}
 
 	static async load(path: string): Promise<RunState> {
@@ -271,6 +277,8 @@ export type RunEventSink = (event: RunEvent) => void;
 /** Commands from the TUI into a live run. */
 export type Command =
 	| { kind: "retry"; id: NodeId }
+	/** Start the selected node immediately, even when its blockers are not complete. */
+	| { kind: "start-node"; id: NodeId }
 	/** Operator guidance for a running node, applied as a follow-up turn. */
 	| { kind: "steer"; id: NodeId; message: string }
 	/** Replace the scheduler's graph with the current editor tree. */
@@ -280,6 +288,42 @@ export type Command =
 	/** Merge completed run branches back into the base branch after the user keeps changes. */
 	| { kind: "integrate" }
 	| { kind: "quit" };
+
+/**
+ * Optional durable multi-loop edge. The engine remains the only scheduler;
+ * these hooks mirror lifecycle facts and route an admitted answer back to the
+ * exact task that is already waiting inside this engine.
+ */
+export interface EnginePlatform {
+	begin(input: {
+		runId: string;
+		tree: Tree;
+		state: RunState;
+		admitResume: (command: ResumeDispatch) => Promise<void>;
+	}): Promise<void>;
+	nodeStarted(input: {
+		runId: string;
+		id: NodeId;
+		agent: AgentKind;
+		tree: Tree;
+		state: RunState;
+	}): void;
+	nodeWaiting(input: {
+		runId: string;
+		id: NodeId;
+		agent: AgentKind;
+		tree: Tree;
+		state: RunState;
+		outcome: AgentOutcome;
+	}): Promise<AgentInputRequestEvent>;
+	nodeFinished(input: {
+		runId: string;
+		id: NodeId;
+		tree: Tree;
+		state: RunState;
+	}): void;
+	end(input: { runId: string; tree: Tree; state: RunState }): Promise<void>;
+}
 
 /** Plan every node sequentially, then run to completion without a TUI. */
 export async function runHeadlessPlanned(
@@ -347,6 +391,9 @@ function printEvent(event: RunEvent): void {
 					console.log(`[${event.id}] plan ${done}/${inner.todos.length} done`);
 					break;
 				}
+				case "input-request":
+					console.log(`[${event.id}] input required (${inner.request.questions.length})`);
+					break;
 			}
 			break;
 		}
@@ -397,15 +444,32 @@ export function ready(tree: Tree, state: RunState): NodeId[] {
 		.map((node) => node.id);
 }
 
-type ScheduleOutcome = "started-batch" | "waiting" | "idle";
+type ScheduleOutcome = "started" | "waiting" | "idle";
 
 type EngineMsg =
 	| { kind: "done"; id: NodeId; token: number; result: NodeResult }
+	| {
+			kind: "waiting";
+			id: NodeId;
+			token: number;
+			agent: AgentKind;
+			outcome: AgentOutcome;
+			resolve: () => void;
+			reject: (error: unknown) => void;
+	  }
+	| {
+			kind: "resume";
+			command: ResumeDispatch;
+			resolve: () => void;
+			reject: (error: unknown) => void;
+	  }
 	| { kind: "command"; command: Command };
 
 interface TaskHandle {
 	token: number;
 	controller: AbortController;
+	answers: Channel<ResumeDispatch>;
+	waiting: boolean;
 }
 
 /**
@@ -420,6 +484,8 @@ export class Engine {
 	readonly plans: Map<NodeId, NodePlan>;
 	readonly events: RunEventSink;
 	readonly sidecar: string | undefined;
+	readonly platform: EnginePlatform | undefined;
+	readonly runId: string;
 	state: RunState;
 	agents = new Map<AgentKind, Agent>();
 	private handles = new Map<NodeId, TaskHandle>();
@@ -438,6 +504,8 @@ export class Engine {
 		events: RunEventSink,
 		state: RunState,
 		sidecar: string | undefined,
+		platform?: EnginePlatform,
+		runId = "run-unknown",
 	) {
 		syncVariableState(tree, state);
 		this.tree = tree;
@@ -447,11 +515,29 @@ export class Engine {
 		this.events = events;
 		this.state = state;
 		this.sidecar = sidecar;
+		this.platform = platform;
+		this.runId = runId;
 	}
 
-	private save(): void {
+	/** Admit one exact durable answer through the engine's central inbox. */
+	admitResume(command: ResumeDispatch): Promise<void> {
+		return new Promise((resolve, reject) => {
+			if (!this.inbox.send({ kind: "resume", command, resolve, reject })) {
+				reject(new Error("loop engine is no longer accepting answers"));
+			}
+		});
+	}
+
+	private async save(): Promise<void> {
 		if (this.sidecar !== undefined) {
-			void this.state.save(this.sidecar).catch(() => {});
+			try {
+				await this.state.save(this.sidecar);
+			} catch (error) {
+				this.events({
+					kind: "notice",
+					text: `run state persistence failed: ${message(error)}`,
+				});
+			}
 		}
 	}
 
@@ -468,6 +554,7 @@ export class Engine {
 		const handle = this.handles.get(id);
 		if (handle !== undefined) {
 			handle.controller.abort();
+			handle.answers.close();
 			this.handles.delete(id);
 		}
 	}
@@ -475,6 +562,7 @@ export class Engine {
 	private abortAllHandles(): void {
 		for (const handle of this.handles.values()) {
 			handle.controller.abort();
+			handle.answers.close();
 		}
 		this.handles.clear();
 	}
@@ -504,6 +592,58 @@ export class Engine {
 		for (;;) {
 			const msg = await this.inbox.receive();
 			if (msg === undefined) return;
+			if (msg.kind === "waiting") {
+				const handle = this.handles.get(msg.id);
+				if (handle?.token !== msg.token) {
+					msg.reject(new Error(`node ${msg.id} is no longer the active task`));
+					continue;
+				}
+				const platform = this.platform;
+				if (platform === undefined) {
+					msg.reject(new Error("this run has no durable question workspace"));
+					continue;
+				}
+				try {
+					const event = await platform.nodeWaiting({
+						runId: this.runId,
+						id: msg.id,
+						agent: msg.agent,
+						tree: this.tree,
+						state: this.state,
+						outcome: msg.outcome,
+					});
+					handle.waiting = true;
+					this.events({ kind: "transcript", id: msg.id, event });
+					msg.resolve();
+				} catch (error) {
+					msg.reject(error);
+				}
+				continue;
+			}
+			if (msg.kind === "resume") {
+				const command = msg.command;
+				const handle = this.handles.get(command.nodeId);
+				if (command.runId !== this.runId) {
+					msg.reject(new Error(`answer belongs to run ${command.runId}, not ${this.runId}`));
+					continue;
+				}
+				if (handle === undefined || !handle.waiting) {
+					msg.reject(new Error(`node ${command.nodeId} is not waiting for input`));
+					continue;
+				}
+				if (!handle.answers.send(command)) {
+					msg.reject(new Error(`node ${command.nodeId} no longer accepts input`));
+					continue;
+				}
+				handle.waiting = false;
+				this.events({
+					kind: "transcript",
+					id: command.nodeId,
+					event: { kind: "system", text: "answer received; resuming" },
+				});
+				msg.resolve();
+				continue;
+			}
 			if (msg.kind === "done") {
 				// A stale token means the node was reset/aborted after this task
 				// started; its result no longer applies.
@@ -512,11 +652,17 @@ export class Engine {
 				this.steerTxs.delete(msg.id);
 				const failed = msg.result.outcome.failed;
 				this.state.record(msg.id, msg.result);
+				this.platform?.nodeFinished({
+					runId: this.runId,
+					id: msg.id,
+					tree: this.tree,
+					state: this.state,
+				});
+				await this.save();
 				this.events({ kind: "finished", id: msg.id, status: failed ? "failed" : "completed" });
-				this.save();
-				if (!this.state.anyRunning()) {
-					const outcome = await this.reconcile(true);
-					if (this.reportSchedulerStop(outcome) && exitWhenIdle) return;
+				const outcome = await this.reconcile(true);
+				if (!this.state.anyRunning() && this.reportSchedulerStop(outcome) && exitWhenIdle) {
+					return;
 				}
 				continue;
 			}
@@ -542,10 +688,13 @@ export class Engine {
 						// Retry never honors exitWhenIdle: it only originates
 						// from the TUI, which keeps the loop alive.
 						const outcome = await this.reconcile(false);
-						this.reportSchedulerStop(outcome);
+						if (!this.state.anyRunning()) this.reportSchedulerStop(outcome);
 					}
 					break;
 				}
+				case "start-node":
+					await this.startNodeNow(command.id);
+					break;
 				case "steer":
 					this.steer(command.id, command.message);
 					break;
@@ -580,34 +729,40 @@ export class Engine {
 			}
 		}
 
+		for (const kind of AGENT_KINDS) {
+			if (JSON.stringify(this.tree.agentConfigs[kind]) !== JSON.stringify(tree.agentConfigs[kind])) {
+				// Running tasks retain their already-created agent. Future tasks must
+				// observe live model, effort, fallback, and Fast-mode changes.
+				this.agents.delete(kind);
+			}
+		}
+
 		syncStateToTree(tree, this.state);
 		this.tree = tree;
 		this.integrated = false;
-		this.save();
+		await this.save();
 		this.events({ kind: "notice", text: "live tree updated" });
 
-		if (!this.state.anyRunning()) {
-			const outcome = await this.reconcile(false);
-			this.reportSchedulerStop(outcome);
-		}
+		const outcome = await this.reconcile(true);
+		if (!this.state.anyRunning()) this.reportSchedulerStop(outcome);
 	}
 
 	/**
-	 * One turn of the global reconcile. A finished batch always settles first
-	 * (`forceSettle`); the initial and retry passes only settle when the
-	 * scheduler turns out to be blocked on a freshly-reset variable.
+	 * Reconsider the whole graph after every completion or graph edit. Derived
+	 * variables refresh before control nodes branch; initial and retry passes
+	 * only refresh when a control node is waiting on a pending variable.
 	 */
-	private async reconcile(forceSettle: boolean): Promise<ScheduleOutcome> {
-		if (forceSettle) {
-			await this.settle();
+	private async reconcile(refreshVariables: boolean): Promise<ScheduleOutcome> {
+		if (refreshVariables) {
+			await this.evaluateVariables();
 		}
-		let outcome = this.scheduleNextBatch();
-		this.save();
-		if (!forceSettle && outcome === "waiting") {
-			await this.settle();
-			outcome = this.scheduleNextBatch();
-			this.save();
+		let outcome = this.scheduleReadyNodes();
+		if (!refreshVariables && outcome === "waiting") {
+			await this.evaluateVariables();
+			outcome = this.scheduleReadyNodes();
 		}
+		if (!this.state.anyRunning()) await this.integrate(false);
+		await this.save();
 		return outcome;
 	}
 
@@ -630,11 +785,11 @@ export class Engine {
 
 	/**
 	 * Announce why the scheduler stopped. Returns whether it is idle/blocked (so
-	 * a headless run may exit); `started-batch` keeps the run going.
+	 * a headless run may exit); `started` keeps the run going.
 	 */
 	private reportSchedulerStop(outcome: ScheduleOutcome): boolean {
 		switch (outcome) {
-			case "started-batch":
+			case "started":
 				return false;
 			case "idle":
 				this.events({ kind: "idle" });
@@ -653,13 +808,13 @@ export class Engine {
 	 * Find every ready node and start it: advance control nodes until the graph
 	 * stops changing, then start all ready prompt nodes. The whole scheduler.
 	 */
-	private scheduleNextBatch(): ScheduleOutcome {
+	private scheduleReadyNodes(): ScheduleOutcome {
 		for (;;) {
 			if (this.runReadyControlNodes()) {
 				continue;
 			}
 			if (this.startReadyPromptNodes() > 0) {
-				return "started-batch";
+				return "started";
 			}
 			return ready(this.tree, this.state).length === 0 ? "idle" : "waiting";
 		}
@@ -672,30 +827,27 @@ export class Engine {
 	private runReadyControlNodes(): boolean {
 		for (const id of ready(this.tree, this.state)) {
 			if (this.state.statusOf(id) !== "pending") continue;
-			const node = this.tree.get(id);
-			if (node === undefined) continue;
-			let step: ControlStep;
-			switch (node.blockType) {
-				case "prompt":
-					continue;
-				case "goto":
-					runGoto(this.tree, this.state, id, this.events, (resetId) => this.abortHandle(resetId));
-					step = "advanced";
-					break;
-				case "if":
-					step = runIf(this.tree, this.state, id, this.events, (resetId) =>
-						this.abortHandle(resetId),
-					);
-					break;
-				case "switch":
-					step = runSwitch(this.tree, this.state, id, this.events, (resetId) =>
-						this.abortHandle(resetId),
-					);
-					break;
-			}
+			const step = this.advanceControlNode(id);
+			if (step === undefined) continue;
 			if (step === "advanced") return true;
 		}
 		return false;
+	}
+
+	/** Advance one control node without applying blocker readiness. */
+	private advanceControlNode(id: NodeId): ControlStep | undefined {
+		const node = this.tree.get(id);
+		if (node === undefined || node.blockType === "prompt") return undefined;
+		const abort = (resetId: NodeId) => this.abortHandle(resetId);
+		switch (node.blockType) {
+			case "goto":
+				runGoto(this.tree, this.state, id, this.events, abort);
+				return "advanced";
+			case "if":
+				return runIf(this.tree, this.state, id, this.events, abort);
+			case "switch":
+				return runSwitch(this.tree, this.state, id, this.events, abort);
+		}
 	}
 
 	/** Start every ready prompt node concurrently. Returns how many started. */
@@ -708,6 +860,46 @@ export class Engine {
 			started += 1;
 		}
 		return started;
+	}
+
+	/**
+	 * Start one operator-selected node from its current graph position. Prompt
+	 * nodes bypass blocker readiness; control nodes evaluate against the current
+	 * snapshot and advance once. Completion returns to the normal scheduler.
+	 */
+	private async startNodeNow(id: NodeId): Promise<void> {
+		const node = this.tree.get(id);
+		if (node === undefined) {
+			this.events({ kind: "notice", text: `cannot start unknown node \`${id}\`` });
+			return;
+		}
+		if (this.state.statusOf(id) === "running") {
+			this.events({ kind: "notice", text: `node \`${id}\` is already running` });
+			return;
+		}
+
+		this.state.resetNodeForRerun(id);
+		this.state.gotoVisits.delete(id);
+		resetVariableState(this.tree, this.state);
+		this.integrated = false;
+		this.events({ kind: "reset", id });
+
+		if (node.blockType === "prompt") {
+			this.events({ kind: "notice", text: `starting node \`${id}\` from current position` });
+			this.start(id);
+			await this.save();
+			return;
+		}
+
+		if (node.blockType === "if" || node.blockType === "switch") {
+			await this.evaluateVariables();
+		}
+		const step = this.advanceControlNode(id);
+		if (step === "waiting") {
+			this.events({ kind: "notice", text: `node \`${id}\` is waiting for variable values` });
+		}
+		const outcome = await this.reconcile(false);
+		if (!this.state.anyRunning()) this.reportSchedulerStop(outcome);
 	}
 
 	/** Mark a node running, decide its engagement from completed blockers, and spawn it. */
@@ -749,6 +941,13 @@ export class Engine {
 
 		this.state.status.set(id, "running");
 		this.events({ kind: "started", id });
+		this.platform?.nodeStarted({
+			runId: this.runId,
+			id,
+			agent: kind,
+			tree: this.tree,
+			state: this.state,
+		});
 
 		const task: TaskInput = {
 			id,
@@ -769,24 +968,29 @@ export class Engine {
 
 		const token = this.nextToken++;
 		const controller = new AbortController();
-		this.handles.set(id, { token, controller });
-		void runNode(agent, this.manager, task, steerRx, this.events, controller.signal).then(
+		const answers = new Channel<ResumeDispatch>();
+		this.handles.set(id, { token, controller, answers, waiting: false });
+		const persistWaiting = (outcome: AgentOutcome) =>
+			new Promise<void>((resolve, reject) => {
+				this.inbox.send({ kind: "waiting", id, token, agent: kind, outcome, resolve, reject });
+			});
+		void runNode(
+			agent,
+			this.manager,
+			task,
+			steerRx,
+			answers,
+			this.platform === undefined ? undefined : persistWaiting,
+			this.events,
+			controller.signal,
+		).then(
 			(result) => {
 				this.inbox.send({ kind: "done", id, token, result });
 			},
 		);
 	}
 
-	/**
-	 * Recompute everything after a batch: merge finished branches, then re-derive
-	 * the workflow variables from the settled run snapshot.
-	 */
-	private async settle(): Promise<void> {
-		await this.integrate(false);
-		await this.evaluateVariables();
-	}
-
-	/** Merge completed sink branches back into the base branch once everything settles. */
+	/** Merge completed sink branches once the workflow reaches a terminal state. */
 	async integrate(partial: boolean): Promise<void> {
 		const manager = this.manager;
 		if (manager === undefined) return;
@@ -802,7 +1006,7 @@ export class Engine {
 				for (const [id, branch] of committed) {
 					this.state.branch.set(id, branch);
 				}
-				this.save();
+				await this.save();
 			} catch {
 				// Best effort: a later integration attempt can retry dirty worktrees.
 			}
@@ -851,12 +1055,12 @@ export class Engine {
 				this.events({ kind: "notice", text: `partial commit failed: ${message(error)}` });
 			}
 		}
-		this.save();
+		await this.save();
 		this.events({ kind: "paused" });
 	}
 
 	/**
-	 * Re-derive every workflow variable from the settled snapshot, skipping any
+	 * Re-derive every workflow variable from the latest completion snapshot, skipping any
 	 * whose inputs are unchanged (fingerprint match).
 	 */
 	async evaluateVariables(): Promise<void> {
@@ -1162,14 +1366,35 @@ export async function run(
 	commands: Channel<Command>,
 	exitWhenIdle: boolean,
 	sidecar: string | undefined,
+	platform?: EnginePlatform,
 ): Promise<void> {
 	const runDir = await createRunDirectory(tree.cwd, events);
 	if (runDir === undefined) return;
 	const manager = await buildManager(tree, runDir.id, events);
-	await new Engine(tree, defaultAgent, manager, new Map(), events, state, sidecar).drive(
-		commands,
-		exitWhenIdle,
+	const engine = new Engine(
+		tree,
+		defaultAgent,
+		manager,
+		new Map(),
+		events,
+		state,
+		sidecar,
+		platform,
+		runDir.id,
 	);
+	if (platform !== undefined) {
+		await platform.begin({
+			runId: runDir.id,
+			tree,
+			state,
+			admitResume: (command) => engine.admitResume(command),
+		});
+	}
+	try {
+		await engine.drive(commands, exitWhenIdle);
+	} finally {
+		await platform?.end({ runId: runDir.id, tree: engine.tree, state: engine.state });
+	}
 }
 
 /**
@@ -1184,16 +1409,24 @@ export async function runPlanned(
 	commands: Channel<Command>,
 	exitWhenIdle: boolean,
 	sidecar: string | undefined,
+	platform?: EnginePlatform,
 ): Promise<void> {
 	const runDir = await createRunDirectory(tree.cwd, events);
 	if (runDir === undefined) return;
 	const manager = await buildManager(tree, runDir.id, events);
 	let liveTree = tree;
+	const planningController = new AbortController();
 
 	// Race the sequential planning pass against commands: quit/pause interrupt
 	// planning while update-tree is deferred.
 	const PLANNING_DONE = Symbol("planning-done");
-	const planning = writeRunPlans(tree, runDir, defaultAgent, events).then(
+	const planning = writeRunPlans(
+		tree,
+		runDir,
+		defaultAgent,
+		events,
+		planningController.signal,
+	).then(
 		(plans) => ({ ok: true as const, plans }),
 		(error: unknown) => ({ ok: false as const, error }),
 	);
@@ -1215,11 +1448,15 @@ export async function runPlanned(
 		}
 		switch (command.kind) {
 			case "quit":
+				planningController.abort();
+				await planning;
 				events({ kind: "notice", text: "planning interrupted" });
 				resetPlanningVisuals(tree, events);
 				events({ kind: "idle" });
 				return;
 			case "pause":
+				planningController.abort();
+				await planning;
 				events({ kind: "notice", text: "planning interrupted" });
 				resetPlanningVisuals(tree, events);
 				events({ kind: "paused" });
@@ -1228,6 +1465,7 @@ export async function runPlanned(
 				events({ kind: "notice", text: "nothing to integrate" });
 				break;
 			case "retry":
+			case "start-node":
 			case "steer":
 				events({ kind: "notice", text: `ignored command for node \`${command.id}\` while planning` });
 				break;
@@ -1255,7 +1493,7 @@ export async function runPlanned(
 
 	resetPlanningVisuals(tree, events);
 
-	await new Engine(
+	const engine = new Engine(
 		liveTree,
 		defaultAgent,
 		manager,
@@ -1263,7 +1501,22 @@ export async function runPlanned(
 		events,
 		state,
 		sidecar,
-	).drive(commands, exitWhenIdle);
+		platform,
+		runDir.id,
+	);
+	if (platform !== undefined) {
+		await platform.begin({
+			runId: runDir.id,
+			tree: liveTree,
+			state,
+			admitResume: (command) => engine.admitResume(command),
+		});
+	}
+	try {
+		await engine.drive(commands, exitWhenIdle);
+	} finally {
+		await platform?.end({ runId: runDir.id, tree: engine.tree, state: engine.state });
+	}
 }
 
 /**
@@ -1283,6 +1536,7 @@ async function writeRunPlans(
 	runDir: RunDirectory,
 	defaultAgent: AgentKind,
 	events: RunEventSink,
+	signal: AbortSignal,
 ): Promise<Map<NodeId, NodePlan>> {
 	events({ kind: "notice", text: `writing plans in ${runDir.relative}` });
 
@@ -1292,6 +1546,7 @@ async function writeRunPlans(
 	const plans = new Map<NodeId, NodePlan>();
 
 	for (const id of order) {
+		if (signal.aborted) throw new Error("planning interrupted");
 		const node = tree.get(id);
 		if (node === undefined) {
 			throw new Error(`planning order referenced missing node \`${id}\``);
@@ -1313,7 +1568,16 @@ async function writeRunPlans(
 		});
 
 		try {
-			const plan = await writeNodePlan(agent, tree, node, planFile, outline, parentPlans, events);
+			const plan = await writeNodePlan(
+				agent,
+				tree,
+				node,
+				planFile,
+				outline,
+				parentPlans,
+				events,
+				signal,
+			);
 			plans.set(id, { text: plan, relativePath: planFile.relative });
 			events({
 				kind: "transcript",
@@ -1322,6 +1586,7 @@ async function writeRunPlans(
 			});
 			events({ kind: "plan-finished", id });
 		} catch (error) {
+			if (signal.aborted) throw error;
 			events({
 				kind: "transcript",
 				id,
@@ -1343,11 +1608,13 @@ async function writeNodePlan(
 	outline: string,
 	parentPlans: string,
 	events: RunEventSink,
+	signal: AbortSignal,
 ): Promise<string> {
 	const relativePath = planFile.relative;
 	let conversation: Conversation = { kind: "new" };
 
 	for (let attempt = 0; attempt < PLAN_WRITE_ATTEMPTS; attempt++) {
+		if (signal.aborted) throw new Error("planning interrupted");
 		const prompt =
 			attempt === 0
 				? composePlanPrompt(node, relativePath, outline, parentPlans)
@@ -1357,6 +1624,7 @@ async function writeNodePlan(
 			sandbox: tree.sandbox,
 			conversation,
 			prompt,
+			signal,
 		};
 		const outcome = await engage(agent, node.id, req, events);
 		if (outcome.failed) {
@@ -1719,10 +1987,10 @@ function composeVariablePrompt(tree: Tree, state: RunState, variable: Variable):
 	const sections = [
 		`You are evaluating one derived workflow variable for Looper.\n\nVariable: \`%${variable.name}\`\nType: ${variable.kind}\n\nVariable instructions:\n${variable.prompt.trim()}`,
 		"Recomputation lifecycle:\n" +
-			"- A settled batch of prompt nodes has finished, or this is the initial variable pass before a control node can choose a branch.\n" +
-			"- No prompt node is currently running. The run snapshot below is the source of truth for this pass.\n" +
+			"- A prompt node has just finished, or this is the initial variable pass before a control node can choose a branch.\n" +
+			"- Other independent prompt nodes may still be running. The snapshot below is the source of truth; only completed nodes have final output.\n" +
 			`- Looper asks one agent per variable, then stores your JSON value as \`%${variable.name}\`.\n` +
-			"- After every variable is ready, `if` and `switch` control nodes read these values to choose the next prompt batch.\n" +
+			"- After every variable is ready, `if` and `switch` control nodes read these values to choose newly runnable nodes.\n" +
 			"- Return the current value for this variable only. Do not edit files, start implementation work, or describe your reasoning.",
 		'Return ONLY a JSON object with exactly one key: "value". The value must match the requested type. Do not modify files.',
 	];
@@ -1854,6 +2122,8 @@ async function runNode(
 	manager: WorktreeManager | undefined,
 	task: TaskInput,
 	steerRx: Channel<string>,
+	answers: Channel<ResumeDispatch>,
+	persistWaiting: ((outcome: AgentOutcome) => Promise<void>) | undefined,
 	events: RunEventSink,
 	signal: AbortSignal,
 ): Promise<NodeResult> {
@@ -1872,7 +2142,7 @@ async function runNode(
 	}
 
 	// 3. Compose the prompt (compacting upstream context) and run it.
-	const prompt = await buildEngagePrompt(agent, task, cwd);
+	const prompt = await buildEngagePrompt(agent, task, cwd, signal);
 	events({ kind: "phase", id, phase: "running" });
 	const req: AgentRequest = {
 		cwd,
@@ -1885,7 +2155,20 @@ async function runNode(
 
 	// 3b. Apply any operator steering queued during the turn as follow-up turns,
 	// before review sees the result.
-	outcome = await applySteers(agent, id, steerRx, task, cwd, outcome, events, signal);
+	if (outcome.inputRequest === undefined) {
+		outcome = await applySteers(agent, id, steerRx, task, cwd, outcome, events, signal);
+	}
+	outcome = await continueAfterQuestions(
+		agent,
+		task,
+		cwd,
+		outcome,
+		steerRx,
+		answers,
+		persistWaiting,
+		events,
+		signal,
+	);
 
 	// 4. Review and revise in a bounded loop.
 	const review = task.review;
@@ -2008,12 +2291,80 @@ async function engage(
 			events({ kind: "transcript", id, event });
 		});
 	} catch (error) {
+		// Operator cancellation is expected control flow, not a transcript error.
+		if (req.signal?.aborted) {
+			return { ...emptyOutcome(), failed: true };
+		}
 		const text = message(error);
 		events({ kind: "transcript", id, event: { kind: "error", text } });
 		// Keep the cause on the outcome so downstream messages and the node's
 		// recorded output explain the failure instead of being blank.
 		return { ...emptyOutcome(), failed: true, finalMessage: text };
 	}
+}
+
+/**
+ * Keep the node task and its worktree alive while durable input is outstanding.
+ * Admission comes back through Engine.admitResume; the continuation resumes the
+ * same agent session when possible and otherwise gets the original task plus
+ * the prior question context and saved answer.
+ */
+async function continueAfterQuestions(
+	agent: Agent,
+	task: TaskInput,
+	cwd: string,
+	initial: AgentOutcome,
+	steerRx: Channel<string>,
+	answers: Channel<ResumeDispatch>,
+	persistWaiting: ((outcome: AgentOutcome) => Promise<void>) | undefined,
+	events: RunEventSink,
+	signal: AbortSignal,
+): Promise<AgentOutcome> {
+	let outcome = initial;
+	while (!outcome.failed && outcome.inputRequest !== undefined && persistWaiting !== undefined) {
+		try {
+			await persistWaiting(outcome);
+		} catch (error) {
+			const text = `input request could not be persisted: ${message(error)}`;
+			events({ kind: "transcript", id: task.id, event: { kind: "error", text } });
+			return { ...outcome, failed: true, finalMessage: text, inputRequest: undefined };
+		}
+		const answer = await answers.receive();
+		if (answer === undefined || signal.aborted) {
+			return { ...outcome, failed: true, inputRequest: undefined };
+		}
+		const session = outcome.sessionId ?? answer.sessionId;
+		const conversation = resumeOrNew(agent, session);
+		const prompt =
+			conversation.kind === "resume"
+				? answer.prompt
+				: [
+						task.head,
+						outcome.finalMessage.trim() === ""
+							? "The previous agent turn paused for user input."
+							: `Previous agent context:\n${outcome.finalMessage.trimEnd()}`,
+						answer.prompt,
+					].join("\n\n");
+		outcome = await engage(
+			agent,
+			task.id,
+			{ cwd, sandbox: task.sandbox, conversation, prompt, signal },
+			events,
+		);
+		if (outcome.inputRequest === undefined) {
+			outcome = await applySteers(
+				agent,
+				task.id,
+				steerRx,
+				task,
+				cwd,
+				outcome,
+				events,
+				signal,
+			);
+		}
+	}
+	return outcome;
 }
 
 type Verdict = { kind: "pass" } | { kind: "revise"; notes: string };
@@ -2152,13 +2503,18 @@ function revisionRequest(
  * Compose the node's engage prompt, compacting any upstream injection to the
  * configured budget. On a compaction error the raw injection is used.
  */
-async function buildEngagePrompt(agent: Agent, task: TaskInput, cwd: string): Promise<string> {
+async function buildEngagePrompt(
+	agent: Agent,
+	task: TaskInput,
+	cwd: string,
+	signal: AbortSignal,
+): Promise<string> {
 	if (task.injectBlocks.length === 0) {
 		return task.head;
 	}
 	let context: string;
 	try {
-		context = await prepareInjection(agent, task.injectBlocks, task.injectBudget, cwd);
+		context = await prepareInjection(agent, task.injectBlocks, task.injectBudget, cwd, signal);
 	} catch {
 		context = renderInjection(task.injectBlocks);
 	}
@@ -2170,12 +2526,13 @@ export async function prepareInjection(
 	blocks: InjectionBlock[],
 	budget: number,
 	cwd: string,
+	signal?: AbortSignal,
 ): Promise<string> {
 	const full = renderInjection(blocks);
 	if ([...full].length <= budget) {
 		return full;
 	}
-	return summarizeInjectionBlocks(agent, blocks, budget, cwd);
+	return summarizeInjectionBlocks(agent, blocks, budget, cwd, signal);
 }
 
 async function summarizeInjectionBlocks(
@@ -2183,6 +2540,7 @@ async function summarizeInjectionBlocks(
 	blocks: InjectionBlock[],
 	budget: number,
 	cwd: string,
+	signal?: AbortSignal,
 ): Promise<string> {
 	if (blocks.length === 0 || budget === 0) {
 		return "";
@@ -2196,7 +2554,12 @@ async function summarizeInjectionBlocks(
 	totalOverhead += 2 * Math.max(0, blockCount - 1); // "\n\n" separators
 
 	if (totalOverhead >= budget) {
-		const request: CompactRequest = { cwd, text: renderInjection(blocks), maxChars: budget };
+		const request: CompactRequest = {
+			cwd,
+			text: renderInjection(blocks),
+			maxChars: budget,
+			signal,
+		};
 		return compact(agent, request);
 	}
 
@@ -2205,7 +2568,12 @@ async function summarizeInjectionBlocks(
 	for (const block of blocks) {
 		let output: string;
 		try {
-			output = await compact(agent, { cwd, text: block.output, maxChars: bodyBudget });
+			output = await compact(agent, {
+				cwd,
+				text: block.output,
+				maxChars: bodyBudget,
+				signal,
+			});
 		} catch {
 			output = truncateChars(block.output, bodyBudget);
 		}

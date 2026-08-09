@@ -1,0 +1,75 @@
+title = "Parallel loop production-line dashboard"
+cwd = "/Users/max/code/looper"
+sandbox = "workspace-write"
+context_window = 200000
+inject_budget = 8000
+max_goto_iterations = 10
+agent = "codex"
+worktrees = true
+
+[agents.codex]
+model = "gpt-5.6-sol"
+effort = "xhigh"
+fast = true
+
+[[nodes]]
+id = "1"
+title = "Specify multi-loop platform contracts"
+prompt = "Act as the technical lead. Inspect the existing CLI, tree/run persistence, agent event normalization, TUI state, tests, and PRINCIPLES.md. Produce and commit a concise implementation-facing specification (in the repository's appropriate docs location) and the smallest shared TypeScript contract module(s) needed by downstream work. Define: loop registry discovery/identity and migration/backward-compatibility; durable per-loop summary/status model; exact status precedence and terminal fallbacks; durable message/question schema and lifecycle; agent event normalization plus text-only fallback; answer/resume semantics; refresh/subscription boundaries; workspace/view state; keyboard and Escape precedence; error/stale-file behavior; and atomicity/concurrency expectations for multiple independent loops. Include acceptance criteria and test matrix. Keep model/business logic outside TUI rendering and preserve the existing single global reconcile scheduler and single-loop CLI behavior. Do not implement the feature wholesale: establish stable, minimal APIs/specifications that parallel implementers can rely on. Typecheck and test the contracts you add."
+engagement = "share"
+
+[[nodes]]
+id = "2"
+blockers = [ "1" ]
+title = "Implement registry, statuses, and question backend"
+prompt = "Implement the durable multi-loop backend exactly against node 1's contract/spec. Add registry/index discovery and safe persistence; compute stable per-loop draft/running/done/needs-user-input/error summaries; and persist per-loop message/question queues with a robust lifecycle. Normalize supported agent requests for user input into structured events/outcomes; provide the specified conservative fallback for text-only adapters; transition the owning loop safely to waiting; and implement answer/resume routing without losing a run or crossing loop boundaries. Maintain backward compatibility with existing TOML and run sidecars, use typed pure APIs for consumers, and do not introduce a second scheduler or put logic in the TUI. Add focused unit tests including persistence/migration, status precedence, question lifecycle, resume, concurrent-loop isolation, and malformed/stale data. Run targeted tests and typecheck, fixing all failures."
+engagement = "new"
+
+[[nodes]]
+id = "3"
+blockers = [ "1" ]
+title = "Build grid dashboard shell in parallel"
+prompt = "In parallel with backend implementation, implement the grid dashboard UI shell from node 1's published contracts without inventing incompatible persistence logic. Make the dashboard the launch/default view and define an adapter boundary so it can consume the real registry when integrated. Build responsive navigable loop cards with name/path/progress/status, selected affordance, mouse selection/opening, hjkl and arrow navigation with deterministic geometry, empty/loading states, terminal-safe color/symbol/border rendering, and the required visual semantics: white draft, dashed green running, solid green done, amber needs-user-input, red error. Implement routing between dashboard and the existing graph/editor, including specified Escape unfocus precedence and return-to-grid behavior. Keep existing editing/review flows intact and isolate UI state/rendering from model code. Add component/state tests with fixtures or the contract's adapter, then run relevant tests and typecheck. Do not change backend persistence or agent runtime code owned by node 2."
+engagement = "new"
+
+[[nodes]]
+id = "4"
+blockers = [ "2" ]
+title = "Review backend contract implementation"
+prompt = "Review node 2 as an adversarial maintainer against node 1's specification and project principles. Inspect its diff and tests; verify data ownership, durability, recovery, status transitions, agent normalization, resume behavior, concurrent-loop isolation, compatibility, and no hidden scheduler. Exercise edge cases with tests or small fixtures: repeated questions, answer after restart, failed resume, interrupted writes, missing loop files, stale queue entries, and simultaneous loop updates. Fix every defect you find directly, simplify overengineered code, and add high-value regression tests. Run targeted tests and typecheck; report the verified contract surface in your completion."
+engagement = "new"
+
+[[nodes]]
+id = "5"
+blockers = [ "3" ]
+title = "Review grid interaction and routing"
+prompt = "Review node 3 independently against node 1's UX contract and existing TUI conventions. Test keyboard and mouse behavior at grid edges and with uneven final rows; launch/default routing; selected-card opening; rerender/refresh behavior; colorless terminal fallbacks; empty and error states; and the complete Escape precedence sequence for focused input, overlay/menu, selection, graph, and grid. Confirm there are no keybinding conflicts with the assistant, text editing, review, or graph operations. Fix issues directly, add focused regression tests, and run targeted tests and typecheck. Keep changes limited to the UI layer/adapter integration points; do not reimplement node 2's backend."
+engagement = "new"
+
+[[nodes]]
+id = "6"
+blockers = [ "4", "5" ]
+title = "Integrate real dashboard data and live refresh"
+prompt = "Integrate the reviewed backend from node 4 with the reviewed grid from node 5 using node 1's contracts. Replace fixtures/adapters with the real registry/status APIs, preserving clean boundaries. Ensure all loops can be displayed and independently opened, and refreshes correctly reflect running, completion, error, and new-question transitions without stale selection or leaked state. Resolve any worktree/integration conflicts carefully rather than weakening the contract. Add integration tests using multiple fixture loops and simulated runtime events. Run typecheck and relevant tests; fix failures."
+engagement = "share"
+
+[[nodes]]
+id = "7"
+blockers = [ "6" ]
+title = "Implement messages and split production workspace"
+prompt = "Build the production-line message workspace on the integrated dashboard. From the grid, Tab must cycle Grid -> Messages -> Half-and-Half deterministically; Shift+Tab must directly enter/toggle Half-and-Half as specified by node 1. Respect focused text inputs and make shortcuts discoverable. Messages must list outstanding questions across loops with ordering, loop/status context, relevant agent context, keyboard and mouse selection, answer composition, durable submit, and correct resume/notification routing. Half-and-Half must pair grid and queue with intuitive focus transfer/navigation. Handle empty, answered, stale/unavailable loop, resume error, and refresh states. Add compact operational complements only where useful: question/failure badges, selected-loop quick actions (open/retry/resume where valid), recent completion/error summary, and shortcut hints. Preserve graph/editor/review flows and reuse typed backend APIs. Add tests for workspace cycling, queue ordering, answer/resume routing, focus behavior, and error states; run typecheck and tests."
+engagement = "share"
+
+[[nodes]]
+id = "8"
+blockers = [ "7" ]
+title = "Review message queue workflow"
+prompt = "Conduct a strict UX and reliability review of node 7 against the contracts and real runtime behavior. Verify no question is lost, duplicated, answered against the wrong loop, or resumed twice; check restart persistence, stale records, failures, keyboard focus, Tab/Shift+Tab transitions, mouse use, narrow terminals, and colorless rendering. Inspect for regressions in default grid launch and graph Escape behavior. Fix all findings directly, add concise regression tests, and run targeted tests plus typecheck."
+engagement = "new"
+
+[[nodes]]
+id = "9"
+blockers = [ "8" ]
+title = "End-to-end production-line verification and polish"
+prompt = "Perform final integration verification across the whole feature. Use realistic test fixtures/mocks for draft, concurrently running, completed, failed, and waiting-for-user loops; validate persistence across restart, live dashboard updates, grid navigation/clicking, Escape semantics, message answers/resume, split workspace, and legacy single-loop CLI/editor/review behavior. Resolve merge or architecture issues, eliminate races and stale refreshes, and keep the implementation simple and aligned with PRINCIPLES.md. Ensure visual status language and ANSI fallbacks are consistent. Update README with dashboard workflow, statuses, keybindings, question queue behavior, and multi-loop operational guidance. Run the full test suite and typecheck; fix all failures before completion."
+engagement = "share"

@@ -10,7 +10,7 @@ import { mkdir, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { detail, run } from "./git.ts";
+import { inspectRepository, run } from "./git.ts";
 import type { NodeId } from "./tree.ts";
 
 /** A checked-out worktree on its own branch. */
@@ -63,24 +63,11 @@ export class WorktreeManager {
 	static async tryNewWithRunId(cwd: string, runId: string): Promise<WorktreeInit> {
 		validateRunId(runId);
 
-		const inside = await run(cwd, ["rev-parse", "--is-inside-work-tree"]);
-		if (!inside.ok || inside.stdout.trim() !== "true") {
-			return { kind: "unavailable", reason: "not inside a git worktree" };
+		const inspection = await inspectRepository(cwd);
+		if (inspection.kind === "unavailable") {
+			return inspection;
 		}
-		const toplevel = await run(cwd, ["rev-parse", "--show-toplevel"]);
-		if (!toplevel.ok) {
-			return {
-				kind: "unavailable",
-				reason: `could not determine git top-level: ${detail(toplevel)}`,
-			};
-		}
-		const repo = toplevel.stdout.trim();
-		const head = await run(repo, ["rev-parse", "HEAD"]);
-		if (!head.ok) {
-			return { kind: "unavailable", reason: "git repo has no commits yet" };
-		}
-		const baseRef = head.stdout.trim();
-		const dirty = (await run(repo, ["status", "--porcelain"])).stdout.trim() !== "";
+		const { repo, head: baseRef, dirty } = inspection.info;
 		if (dirty) {
 			return {
 				kind: "unavailable",

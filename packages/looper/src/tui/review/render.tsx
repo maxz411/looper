@@ -20,7 +20,9 @@ import {
 	type SideBySideRow,
 } from "../../review/index.ts";
 import type { Rect } from "../graph.ts";
+import { visualRows } from "../components/canvas.ts";
 import type { App } from "../store.ts";
+import { modeBarBackground } from "../theme.ts";
 import {
 	centeredRect,
 	reviewScreenLayout,
@@ -41,7 +43,6 @@ import {
 const ADDED_BG = "#005f00"; // ansi 22
 const REMOVED_BG = "#5f0000"; // ansi 52
 const FILLER_BG = "#262626"; // ansi 235
-const STATUS_BG = "#303030"; // ansi 236
 
 /** A styled run of text; the ink-free building block used by the pure helpers. */
 export interface StyledSpan {
@@ -331,15 +332,24 @@ function ChatPanel({ app, area }: { app: App; area: Rect }): React.JSX.Element {
 	const messagesHeight = Math.max(0, innerHeight - inputHeight);
 	const active = chat.input !== undefined;
 
+	const rows = chat.messages.flatMap((message) =>
+		visualRows(`${chatRoleLabel(message.role)}: ${message.text}`, Math.max(1, innerWidth)).map(
+			(text) => ({ text, role: message.role }),
+		),
+	);
+	const scrollLimit = Math.max(0, rows.length - messagesHeight);
+	chat.scroll = Math.min(chat.scroll, scrollLimit);
+	const end = Math.max(0, rows.length - chat.scroll);
+	const visible = rows.slice(Math.max(0, end - messagesHeight), end);
 	const messages =
 		chat.messages.length === 0 ? (
 			<Dim text="no review chat yet" />
 		) : (
-			chat.messages.slice(-Math.max(messagesHeight, 1)).map((message, index) => (
-				<Text key={index} color={chatRoleColor(message.role)} wrap="wrap">
-					{`${chatRoleLabel(message.role)}: ${message.text}`}
-				</Text>
-			))
+			stackedReviewLines(
+				visible.map((row) => (
+					<Text color={chatRoleColor(row.role)}>{row.text === "" ? " " : row.text}</Text>
+				)),
+			)
 		);
 
 	return (
@@ -560,8 +570,8 @@ function FooterLine({ app, width }: { app: App; width: number }): React.JSX.Elem
 	}
 	return (
 		<Box width={width} height={1}>
-			<Text color="gray" wrap="truncate">
-				{hint}
+			<Text color="white" backgroundColor={modeBarBackground("review")} wrap="truncate">
+				{hint.padEnd(width)}
 			</Text>
 		</Box>
 	);
@@ -574,7 +584,7 @@ function StatusLine({ app, width }: { app: App; width: number }): React.JSX.Elem
 	const text = ` REVIEW  ${reviewScopeLabel(state.scope)}  file ${fileLabel}  |  ${app.status}`;
 	return (
 		<Box width={width} height={1}>
-			<Text backgroundColor={STATUS_BG} color="white" wrap="truncate">
+			<Text backgroundColor={modeBarBackground("review")} color="white" wrap="truncate">
 				{text.padEnd(width)}
 			</Text>
 		</Box>
@@ -625,6 +635,19 @@ function chatRoleColor(role: ReviewChatRole): string | undefined {
 		case "system":
 			return "gray";
 	}
+}
+
+function stackedReviewLines(lines: React.ReactNode[]): React.ReactNode {
+	return (
+		<Text>
+			{lines.map((line, index) => (
+				<React.Fragment key={index}>
+					{index > 0 ? "\n" : null}
+					{line}
+				</React.Fragment>
+			))}
+		</Text>
+	);
 }
 
 function Dim({ text }: { text: string }): React.JSX.Element {
@@ -684,7 +707,7 @@ function Frame({
 		<Box flexDirection="column" width={width} height={height} flexShrink={0}>
 			<Text wrap="truncate">
 				<Text color={borderColor} bold={borderBold}>
-					┌
+					╭
 				</Text>
 				{titleSpans.map((span, index) => (
 					<Text key={index} color={span.color} bold={span.bold}>
@@ -692,7 +715,7 @@ function Frame({
 					</Text>
 				))}
 				<Text color={borderColor} bold={borderBold}>
-					{`${"─".repeat(Math.max(0, innerWidth - titleLen))}┐`}
+					{`${"─".repeat(Math.max(0, innerWidth - titleLen))}╮`}
 				</Text>
 			</Text>
 			<Box flexDirection="row" height={innerHeight}>
@@ -718,7 +741,7 @@ function Frame({
 			</Box>
 			<Text wrap="truncate">
 				<Text color={borderColor} bold={borderBold}>
-					{`└${"─".repeat(innerWidth)}┘`}
+					{`╰${"─".repeat(innerWidth)}╯`}
 				</Text>
 			</Text>
 		</Box>

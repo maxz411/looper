@@ -60,6 +60,7 @@ blockers = ["all"]
 [agents.codex]
 model = "gpt-5.4"
 effort = "xhigh"
+fast = true
 
 [agents.claude]
 model = "opus"
@@ -70,10 +71,22 @@ id = "1"
 prompt = "a"
 `);
 		expect(tree.agentConfigs.codex.model).toBe("gpt-5.4");
+		expect(tree.agentConfigs.codex.fast).toBe(true);
 		expect(tree.agentConfigs.claude.fallbackModels).toEqual(["sonnet", "haiku"]);
 		const toml = tree.toToml();
 		expect(toml).toContain("[agents.codex]");
+		expect(toml).toContain("fast = true");
 		expect(toml).toContain("fallback_models");
+	});
+
+	test("Codex Fast mode defaults off for existing trees", () => {
+		const tree = Tree.fromToml(`
+[[nodes]]
+id = "1"
+prompt = "a"
+`);
+		expect(tree.agentConfigs.codex.fast).toBe(false);
+		expect(tree.toToml()).not.toContain("fast =");
 	});
 
 	test("goto target must be upstream", () => {

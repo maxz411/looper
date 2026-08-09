@@ -14,6 +14,7 @@ import {
 	engagementToWire,
 	type EngagementStrategy,
 } from "./engagement.ts";
+import { createWireDecoder, type WireTable } from "./wire.ts";
 
 /**
  * A short, public node id (`"1"`, `"2"`, ... `"10"`). Users reference these as
@@ -37,19 +38,23 @@ export function blockerIsAll(blocker: Blocker): boolean {
 	return blocker === ALL_BLOCKER;
 }
 
+export const SANDBOX_MODES = Object.freeze([
+	"workspace-write",
+	"read-only",
+	"danger-full-access",
+] as const);
+
 /** Sandbox policy passed straight through to the agent CLI (`--sandbox` value). */
-export type SandboxMode = "workspace-write" | "read-only" | "danger-full-access";
+export type SandboxMode = (typeof SANDBOX_MODES)[number];
 
 export const DEFAULT_SANDBOX: SandboxMode = "workspace-write";
 
-const SANDBOX_MODES: readonly SandboxMode[] = ["workspace-write", "read-only", "danger-full-access"];
+export const AGENT_KINDS = Object.freeze(["codex", "cursor", "claude"] as const);
 
 /** Which backend CLI drives a node. */
-export type AgentKind = "codex" | "cursor" | "claude";
+export type AgentKind = (typeof AGENT_KINDS)[number];
 
 export const DEFAULT_AGENT: AgentKind = "codex";
-
-const AGENT_KINDS: readonly AgentKind[] = ["codex", "cursor", "claude"];
 
 /** Cycle order used by the editor's per-node agent override; wraps claude -> codex. */
 export function nextAgentKind(kind: AgentKind): AgentKind {
@@ -66,6 +71,8 @@ export function nextAgentKind(kind: AgentKind): AgentKind {
 export interface CodexConfig {
 	model?: string;
 	effort?: string;
+	/** Use Codex's priority service tier. Off explicitly selects the standard tier. */
+	fast: boolean;
 }
 
 export interface CursorConfig {
@@ -85,7 +92,7 @@ export interface AgentConfigs {
 }
 
 export const defaultAgentConfigs = (): AgentConfigs => ({
-	codex: {},
+	codex: { fast: false },
 	cursor: {},
 	claude: { fallbackModels: [] },
 });
@@ -992,61 +999,7 @@ export class Tree {
 
 // --- wire (TOML) form ------------------------------------------------------
 
-type WireTable = Record<string, unknown>;
-
-function asTable(value: unknown, what: string): WireTable {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
-		throw new Error(`invalid tree TOML: ${what} must be a table`);
-	}
-	return value as WireTable;
-}
-
-function optionalString(table: WireTable, key: string): string | undefined {
-	const value = table[key];
-	if (value === undefined) return undefined;
-	if (typeof value !== "string") throw new Error(`invalid tree TOML: \`${key}\` must be a string`);
-	return value;
-}
-
-function optionalNumber(table: WireTable, key: string): number | undefined {
-	const value = table[key];
-	if (value === undefined) return undefined;
-	if (typeof value !== "number" || !Number.isFinite(value)) {
-		throw new Error(`invalid tree TOML: \`${key}\` must be a number`);
-	}
-	return value;
-}
-
-function optionalBool(table: WireTable, key: string): boolean | undefined {
-	const value = table[key];
-	if (value === undefined) return undefined;
-	if (typeof value !== "boolean") throw new Error(`invalid tree TOML: \`${key}\` must be a boolean`);
-	return value;
-}
-
-function stringArray(table: WireTable, key: string): string[] | undefined {
-	const value = table[key];
-	if (value === undefined) return undefined;
-	if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
-		throw new Error(`invalid tree TOML: \`${key}\` must be an array of strings`);
-	}
-	return value as string[];
-}
-
-function enumValue<T extends string>(
-	table: WireTable,
-	key: string,
-	allowed: readonly T[],
-): T | undefined {
-	const value = optionalString(table, key);
-	if (value === undefined) return undefined;
-	if (!allowed.includes(value as T)) {
-		throw new Error(
-			`invalid tree TOML: \`${key}\` must be one of ${allowed.map((v) => `\`${v}\``).join(", ")}`,
-		);
-	}
-	return value as T;
-}
+const wire = createWireDecoder("tree");
 
 /** smol-toml may hand back Date objects for TOML datetimes; reject them as JSON. */
 function toJsonValue(value: unknown, what: string): JsonValue {
@@ -1068,26 +1021,26 @@ function toJsonValue(value: unknown, what: string): JsonValue {
 }
 
 function nodeFromWire(raw: unknown, index: number): Node {
-	const table = asTable(raw, `nodes[${index}]`);
-	const id = optionalString(table, "id");
+	const table = wire.asTable(raw, `nodes[${index}]`);
+	const id = wire.optionalString(table, "id");
 	if (id === undefined || id === "") {
 		throw new Error(`invalid tree TOML: nodes[${index}] is missing \`id\``);
 	}
 	const node = newNode(id);
-	node.blockType = enumValue(table, "type", BLOCK_TYPES) ?? "prompt";
-	node.blockers = stringArray(table, "blockers") ?? [];
-	node.gotoTarget = optionalString(table, "goto_target");
-	node.condition = optionalString(table, "condition");
-	node.thenTarget = optionalString(table, "then_target");
-	node.elseTarget = optionalString(table, "else_target");
-	node.switchRef = optionalString(table, "switch");
-	node.defaultTarget = optionalString(table, "default_target");
-	node.title = optionalString(table, "title");
-	node.prompt = optionalString(table, "prompt") ?? "";
+	node.blockType = wire.enumValue(table, "type", BLOCK_TYPES) ?? "prompt";
+	node.blockers = wire.stringArray(table, "blockers") ?? [];
+	node.gotoTarget = wire.optionalString(table, "goto_target");
+	node.condition = wire.optionalString(table, "condition");
+	node.thenTarget = wire.optionalString(table, "then_target");
+	node.elseTarget = wire.optionalString(table, "else_target");
+	node.switchRef = wire.optionalString(table, "switch");
+	node.defaultTarget = wire.optionalString(table, "default_target");
+	node.title = wire.optionalString(table, "title");
+	node.prompt = wire.optionalString(table, "prompt") ?? "";
 	if (table["engagement"] !== undefined) {
 		node.engagement = engagementFromWire(table["engagement"]);
 	}
-	node.agent = enumValue(table, "agent", AGENT_KINDS);
+	node.agent = wire.enumValue(table, "agent", AGENT_KINDS);
 
 	const switchCases = table["switch_cases"];
 	if (switchCases !== undefined) {
@@ -1095,8 +1048,8 @@ function nodeFromWire(raw: unknown, index: number): Node {
 			throw new Error(`invalid tree TOML: node \`${id}\` switch_cases must be an array`);
 		}
 		node.switchCases = switchCases.map((raw, caseIndex) => {
-			const caseTable = asTable(raw, `node \`${id}\` switch_cases[${caseIndex}]`);
-			const target = optionalString(caseTable, "target");
+			const caseTable = wire.asTable(raw, `node \`${id}\` switch_cases[${caseIndex}]`);
+			const target = wire.optionalString(caseTable, "target");
 			if (target === undefined) {
 				throw new Error(`invalid tree TOML: node \`${id}\` switch_cases[${caseIndex}] is missing target`);
 			}
@@ -1109,10 +1062,10 @@ function nodeFromWire(raw: unknown, index: number): Node {
 
 	const review = table["review"];
 	if (review !== undefined) {
-		const reviewTable = asTable(review, `node \`${id}\` review`);
+		const reviewTable = wire.asTable(review, `node \`${id}\` review`);
 		node.review = {
-			maxRetries: optionalNumber(reviewTable, "max_retries") ?? DEFAULT_MAX_RETRIES,
-			instructions: optionalString(reviewTable, "instructions"),
+			maxRetries: wire.optionalNumber(reviewTable, "max_retries") ?? DEFAULT_MAX_RETRIES,
+			instructions: wire.optionalString(reviewTable, "instructions"),
 		};
 	}
 
@@ -1121,33 +1074,35 @@ function nodeFromWire(raw: unknown, index: number): Node {
 
 function treeFromWire(raw: WireTable): Tree {
 	const tree = new Tree();
-	tree.title = optionalString(raw, "title");
-	tree.cwd = optionalString(raw, "cwd") ?? DEFAULT_CWD;
-	tree.sandbox = enumValue(raw, "sandbox", SANDBOX_MODES) ?? DEFAULT_SANDBOX;
-	tree.contextWindow = optionalNumber(raw, "context_window") ?? DEFAULT_CONTEXT_WINDOW;
-	tree.injectBudget = optionalNumber(raw, "inject_budget") ?? DEFAULT_INJECT_BUDGET;
-	tree.maxGotoIterations = optionalNumber(raw, "max_goto_iterations") ?? DEFAULT_MAX_GOTO_ITERATIONS;
-	tree.agent = enumValue(raw, "agent", AGENT_KINDS) ?? DEFAULT_AGENT;
-	tree.worktrees = optionalBool(raw, "worktrees") ?? true;
+	tree.title = wire.optionalString(raw, "title");
+	tree.cwd = wire.optionalString(raw, "cwd") ?? DEFAULT_CWD;
+	tree.sandbox = wire.enumValue(raw, "sandbox", SANDBOX_MODES) ?? DEFAULT_SANDBOX;
+	tree.contextWindow = wire.optionalNumber(raw, "context_window") ?? DEFAULT_CONTEXT_WINDOW;
+	tree.injectBudget = wire.optionalNumber(raw, "inject_budget") ?? DEFAULT_INJECT_BUDGET;
+	tree.maxGotoIterations =
+		wire.optionalNumber(raw, "max_goto_iterations") ?? DEFAULT_MAX_GOTO_ITERATIONS;
+	tree.agent = wire.enumValue(raw, "agent", AGENT_KINDS) ?? DEFAULT_AGENT;
+	tree.worktrees = wire.optionalBool(raw, "worktrees") ?? true;
 
 	const agents = raw["agents"];
 	if (agents !== undefined) {
-		const agentsTable = asTable(agents, "agents");
+		const agentsTable = wire.asTable(agents, "agents");
 		const configs = defaultAgentConfigs();
 		if (agentsTable["codex"] !== undefined) {
-			const codex = asTable(agentsTable["codex"], "agents.codex");
-			configs.codex.model = optionalString(codex, "model");
-			configs.codex.effort = optionalString(codex, "effort");
+			const codex = wire.asTable(agentsTable["codex"], "agents.codex");
+			configs.codex.model = wire.optionalString(codex, "model");
+			configs.codex.effort = wire.optionalString(codex, "effort");
+			configs.codex.fast = wire.optionalBool(codex, "fast") ?? false;
 		}
 		if (agentsTable["cursor"] !== undefined) {
-			const cursor = asTable(agentsTable["cursor"], "agents.cursor");
-			configs.cursor.model = optionalString(cursor, "model");
+			const cursor = wire.asTable(agentsTable["cursor"], "agents.cursor");
+			configs.cursor.model = wire.optionalString(cursor, "model");
 		}
 		if (agentsTable["claude"] !== undefined) {
-			const claude = asTable(agentsTable["claude"], "agents.claude");
-			configs.claude.model = optionalString(claude, "model");
-			configs.claude.effort = optionalString(claude, "effort");
-			configs.claude.fallbackModels = stringArray(claude, "fallback_models") ?? [];
+			const claude = wire.asTable(agentsTable["claude"], "agents.claude");
+			configs.claude.model = wire.optionalString(claude, "model");
+			configs.claude.effort = wire.optionalString(claude, "effort");
+			configs.claude.fallbackModels = wire.stringArray(claude, "fallback_models") ?? [];
 		}
 		tree.agentConfigs = configs;
 	}
@@ -1156,13 +1111,13 @@ function treeFromWire(raw: WireTable): Tree {
 	if (variables !== undefined) {
 		if (!Array.isArray(variables)) throw new Error("invalid tree TOML: variables must be an array");
 		tree.variables = variables.map((raw, index) => {
-			const table = asTable(raw, `variables[${index}]`);
-			const name = optionalString(table, "name");
-			const kind = enumValue(table, "type", VARIABLE_TYPES);
+			const table = wire.asTable(raw, `variables[${index}]`);
+			const name = wire.optionalString(table, "name");
+			const kind = wire.enumValue(table, "type", VARIABLE_TYPES);
 			if (name === undefined || kind === undefined) {
 				throw new Error(`invalid tree TOML: variables[${index}] needs \`name\` and \`type\``);
 			}
-			return { name, kind, prompt: optionalString(table, "prompt") ?? "" };
+			return { name, kind, prompt: wire.optionalString(table, "prompt") ?? "" };
 		});
 	}
 
@@ -1176,7 +1131,7 @@ function treeFromWire(raw: WireTable): Tree {
 }
 
 function codexConfigIsEmpty(config: CodexConfig): boolean {
-	return config.model === undefined && config.effort === undefined;
+	return config.model === undefined && config.effort === undefined && !config.fast;
 }
 
 function cursorConfigIsEmpty(config: CursorConfig): boolean {
@@ -1242,6 +1197,7 @@ function treeToWire(tree: Tree): WireTable {
 			const codex: WireTable = {};
 			if (tree.agentConfigs.codex.model !== undefined) codex["model"] = tree.agentConfigs.codex.model;
 			if (tree.agentConfigs.codex.effort !== undefined) codex["effort"] = tree.agentConfigs.codex.effort;
+			if (tree.agentConfigs.codex.fast) codex["fast"] = true;
 			agents["codex"] = codex;
 		}
 		if (!cursorConfigIsEmpty(tree.agentConfigs.cursor)) {

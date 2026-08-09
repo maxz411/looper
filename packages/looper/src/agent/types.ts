@@ -6,6 +6,10 @@
 // (@earendil-works/pi-agent-core) plugs in later.
 
 import type { SandboxMode } from "../tree.ts";
+import type {
+	AgentInputRequestEvent,
+	AgentQuestionCandidate,
+} from "../multi-loop/contracts.ts";
 
 /** An opaque conversation/session id handed back by an agent and used to resume. */
 export type SessionId = string;
@@ -52,6 +56,7 @@ export interface AgentRequest {
 export interface ResponseRequest {
 	cwd: string;
 	prompt: string;
+	signal?: AbortSignal;
 }
 
 /** A planning request: a prompt plus a JSON Schema describing the expected output. */
@@ -60,6 +65,7 @@ export interface PlanRequest {
 	sandbox: SandboxMode;
 	prompt: string;
 	schema: JsonValue;
+	signal?: AbortSignal;
 }
 
 /** A todo/plan checklist item streamed by the agent. */
@@ -75,7 +81,8 @@ export type AgentEvent =
 	| { kind: "activity"; text: string }
 	| { kind: "todos"; todos: TodoItem[] }
 	| { kind: "system"; text: string }
-	| { kind: "error"; text: string };
+	| { kind: "error"; text: string }
+	| AgentInputRequestEvent;
 
 /** Where streamed events are delivered. Callbacks so parsers can stay synchronous. */
 export type EventSink = (event: AgentEvent) => void;
@@ -86,6 +93,8 @@ export interface AgentOutcome {
 	finalMessage: string;
 	usage: TokenUsage | undefined;
 	failed: boolean;
+	/** Complete native/text-fallback request; the owning runtime persists it before publishing. */
+	inputRequest?: AgentQuestionCandidate;
 }
 
 export const emptyOutcome = (): AgentOutcome => ({
@@ -128,7 +137,13 @@ export class UnsupportedPlanError extends Error {
 /** Default `respond` implementation: one read-only engagement, events dropped. */
 export async function respondViaEngage(agent: Agent, req: ResponseRequest): Promise<string> {
 	const outcome = await agent.engage(
-		{ cwd: req.cwd, sandbox: "read-only", conversation: { kind: "new" }, prompt: req.prompt },
+		{
+			cwd: req.cwd,
+			sandbox: "read-only",
+			conversation: { kind: "new" },
+			prompt: req.prompt,
+			signal: req.signal,
+		},
 		() => {},
 	);
 	return outcome.finalMessage;

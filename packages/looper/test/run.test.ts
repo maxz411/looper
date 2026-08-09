@@ -83,7 +83,7 @@ describe("run scheduling", () => {
 		expect(ready(tree, state)).toEqual(["3"]);
 	});
 
-	test("downstream waits for whole prompt batch to settle", async () => {
+	test("downstream starts as soon as its blocker finishes", async () => {
 		const tree = treeWith([node("1", []), node("2", []), node("3", ["1"])]);
 		const state = RunState.forTree(tree);
 		const seen: RunEvent[] = [];
@@ -109,7 +109,8 @@ describe("run scheduling", () => {
 		const finished1 = position((e) => e.kind === "finished" && e.id === "1");
 		const finished2 = position((e) => e.kind === "finished" && e.id === "2");
 		expect(finished1).toBeLessThan(finished2);
-		expect(finished2).toBeLessThan(started3);
+		expect(finished1).toBeLessThan(started3);
+		expect(started3).toBeLessThan(finished2);
 	});
 
 	test("update tree schedules nodes added during live run", async () => {
@@ -156,21 +157,95 @@ describe("run scheduling", () => {
 			await sleep(1);
 		}
 
-		const updated = treeWith([node("1", []), node("2", ["1"])]);
+		const updated = treeWith([node("1", []), node("2", ["1"]), node("3", [])]);
 		commands.send({ kind: "update-tree", tree: updated });
-		await sleep(1);
+		while (!seen.some((e) => e.kind === "started" && e.id === "3")) {
+			await sleep(1);
+		}
+		expect(seen.some((e) => e.kind === "finished" && e.id === "1")).toBe(false);
 		releaseFirst();
 		await drive;
 
 		const position = (matches: (event: RunEvent) => boolean) => seen.findIndex(matches);
 		const updatedAt = position((e) => e.kind === "notice" && e.text === "live tree updated");
+		const started3 = position((e) => e.kind === "started" && e.id === "3");
 		const started2 = position((e) => e.kind === "started" && e.id === "2");
 		const finished2 = position(
 			(e) => e.kind === "finished" && e.id === "2" && e.status === "completed",
 		);
 		expect(updatedAt).toBeGreaterThanOrEqual(0);
+		expect(updatedAt).toBeLessThan(started3);
 		expect(updatedAt).toBeLessThan(started2);
 		expect(started2).toBeLessThan(finished2);
+	});
+
+	test("start-node launches a selected pending node without waiting for blockers", async () => {
+		const tree = treeWith([node("1", []), node("2", ["1"])]);
+		const state = RunState.forTree(tree);
+		state.status.set("1", "failed");
+		const seen: RunEvent[] = [];
+		const commands = new Channel<Command>();
+		let finishSelected = () => {};
+		const selectedFinished = new Promise<void>((resolve) => {
+			finishSelected = resolve;
+		});
+		const engine = new Engine(
+			tree,
+			"codex",
+			undefined,
+			new Map(),
+			(event) => {
+				seen.push(event);
+				if (event.kind === "finished" && event.id === "2") finishSelected();
+			},
+			state,
+			undefined,
+		);
+		engine.agents.set("codex", new TimedAgent());
+
+		const drive = engine.drive(commands, false);
+		commands.send({ kind: "start-node", id: "2" });
+		await selectedFinished;
+		commands.send({ kind: "quit" });
+		await drive;
+
+		expect(state.statusOf("1")).toBe("failed");
+		expect(state.statusOf("2")).toBe("completed");
+		expect(seen).toContainEqual({ kind: "started", id: "2" });
+		expect(seen).toContainEqual({
+			kind: "notice",
+			text: "starting node `2` from current position",
+		});
+	});
+
+	test("live agent setting changes invalidate the cached backend for future nodes", async () => {
+		const tree = treeWith([node("1", [])]);
+		const state = RunState.forTree(tree);
+		state.status.set("1", "failed");
+		const commands = new Channel<Command>();
+		const engine = new Engine(
+			tree,
+			"codex",
+			undefined,
+			new Map(),
+			(event) => {
+				if (event.kind === "notice" && event.text === "live tree updated") {
+					commands.send({ kind: "quit" });
+				}
+			},
+			state,
+			undefined,
+		);
+		engine.agents.set("codex", new TimedAgent());
+
+		const updated = tree.clone();
+		updated.agentConfigs.codex.fast = true;
+		const drive = engine.drive(commands, false);
+		commands.send({ kind: "update-tree", tree: updated });
+		await drive;
+
+		expect(engine.tree.agentConfigs.codex.fast).toBe(true);
+		expect(engine.agents.has("codex")).toBe(false);
 	});
 });
 
@@ -232,7 +307,7 @@ describe("planning", () => {
 });
 
 describe("variables", () => {
-	test("variable recompute is derived from the settled snapshot", async () => {
+	test("variable recompute is derived from the latest completion snapshot", async () => {
 		const tree = treeWith([node("1", [])]);
 		tree.variables = [
 			{ name: "should_continue", kind: "boolean", prompt: "Whether the loop should continue." },
@@ -270,7 +345,8 @@ describe("variables", () => {
 
 		const prompt = prompts[0] ?? "";
 		expect(prompt).toContain("derived workflow variable");
-		expect(prompt).toContain("settled batch of prompt nodes has finished");
+		expect(prompt).toContain("prompt node has just finished");
+		expect(prompt).toContain("independent prompt nodes may still be running");
 		expect(prompt).toContain("After every variable is ready");
 		expect(prompt).toContain("`if` and `switch` control nodes");
 		expect(prompt).toContain("Current run snapshot");
@@ -379,5 +455,24 @@ describe("misc", () => {
 			value: true,
 			inputFingerprint: "abc",
 		});
+	});
+
+	test("concurrent sidecar saves preserve call order without changing the wire shape", async () => {
+		const cwd = await mkdtemp(join(tmpdir(), "looper-sidecar-order-test-"));
+		try {
+			const path = join(cwd, "tree.run.json");
+			const tree = treeWith([node("1", [])]);
+			const state = RunState.forTree(tree);
+			state.output.set("1", "first");
+			const first = state.save(path);
+			state.output.set("1", "second");
+			const second = state.save(path);
+			await Promise.all([first, second]);
+			const restored = await RunState.load(path);
+			expect(restored.output.get("1")).toBe("second");
+			expect(JSON.parse(restored.toJson())).toHaveProperty("status");
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
 	});
 });

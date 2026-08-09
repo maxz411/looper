@@ -85,6 +85,8 @@ export class ReviewChatState {
 	messages: ReviewChatMessage[] = [];
 	session: SessionId | undefined;
 	running = false;
+	/** Visual rows up from the newest review-chat output. */
+	scroll = 0;
 
 	constructor(agent: AgentKind) {
 		this.agent = agent;

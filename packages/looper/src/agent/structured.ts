@@ -12,6 +12,7 @@ export interface StructuredRequest {
 	schema: JsonValue;
 	prompt: string;
 	maxAttempts: number;
+	signal?: AbortSignal;
 }
 
 export interface StructuredAttempt {
@@ -134,6 +135,7 @@ async function runAttempt(
 				sandbox: req.sandbox,
 				prompt,
 				schema: req.schema,
+				signal: req.signal,
 			});
 			return { kind: "ready", value, rawOutput: JSON.stringify(value) };
 		} catch (error) {
@@ -143,7 +145,7 @@ async function runAttempt(
 
 	let rawOutput: string;
 	try {
-		rawOutput = await agent.respond({ cwd: req.cwd, prompt });
+		rawOutput = await agent.respond({ cwd: req.cwd, prompt, signal: req.signal });
 	} catch (error) {
 		return { kind: "agent-failed", error: error instanceof Error ? error.message : String(error) };
 	}

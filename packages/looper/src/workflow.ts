@@ -11,6 +11,7 @@ import {
 } from "./engagement.ts";
 import {
 	type AgentKind,
+	AGENT_KINDS,
 	DEFAULT_AGENT,
 	DEFAULT_CONTEXT_WINDOW,
 	DEFAULT_CWD,
@@ -21,12 +22,10 @@ import {
 	type NodeId,
 	type ReviewPolicy,
 	type SandboxMode,
+	SANDBOX_MODES,
 	Tree,
 } from "./tree.ts";
-
-// Local copies of the enum wire values; tree.ts keeps its own lists private.
-const SANDBOX_MODES: readonly SandboxMode[] = ["workspace-write", "read-only", "danger-full-access"];
-const AGENT_KINDS: readonly AgentKind[] = ["codex", "cursor", "claude"];
+import { createWireDecoder, type WireTable } from "./wire.ts";
 
 /**
  * The `loop.toml` schema. Field defaults mirror [`Tree`] so a loop inherits the
@@ -118,61 +117,26 @@ function planPrompt(tasks: string[]): string {
 
 // --- wire (TOML) form --------------------------------------------------------
 
-type WireTable = Record<string, unknown>;
-
-function optionalString(table: WireTable, key: string): string | undefined {
-	const value = table[key];
-	if (value === undefined) return undefined;
-	if (typeof value !== "string") {
-		throw new Error(`invalid workflow TOML: \`${key}\` must be a string`);
-	}
-	return value;
-}
-
-function optionalNumber(table: WireTable, key: string): number | undefined {
-	const value = table[key];
-	if (value === undefined) return undefined;
-	if (typeof value !== "number" || !Number.isFinite(value)) {
-		throw new Error(`invalid workflow TOML: \`${key}\` must be a number`);
-	}
-	return value;
-}
-
-function enumValue<T extends string>(
-	table: WireTable,
-	key: string,
-	allowed: readonly T[],
-): T | undefined {
-	const value = optionalString(table, key);
-	if (value === undefined) return undefined;
-	if (!allowed.includes(value as T)) {
-		throw new Error(
-			`invalid workflow TOML: \`${key}\` must be one of ${allowed.map((v) => `\`${v}\``).join(", ")}`,
-		);
-	}
-	return value as T;
-}
+const wire = createWireDecoder("workflow");
 
 function workflowFromWire(raw: WireTable): WorkflowSpec {
 	const spec = new WorkflowSpec();
-	spec.title = optionalString(raw, "title");
-	spec.cwd = optionalString(raw, "cwd") ?? DEFAULT_CWD;
-	spec.sandbox = enumValue(raw, "sandbox", SANDBOX_MODES) ?? DEFAULT_SANDBOX;
-	spec.agent = enumValue(raw, "agent", AGENT_KINDS) ?? DEFAULT_AGENT;
-	spec.contextWindow = optionalNumber(raw, "context_window") ?? DEFAULT_CONTEXT_WINDOW;
+	spec.title = wire.optionalString(raw, "title");
+	spec.cwd = wire.optionalString(raw, "cwd") ?? DEFAULT_CWD;
+	spec.sandbox = wire.enumValue(raw, "sandbox", SANDBOX_MODES) ?? DEFAULT_SANDBOX;
+	spec.agent = wire.enumValue(raw, "agent", AGENT_KINDS) ?? DEFAULT_AGENT;
+	spec.contextWindow = wire.optionalNumber(raw, "context_window") ?? DEFAULT_CONTEXT_WINDOW;
 	if (raw["engagement"] !== undefined) {
 		spec.engagement = engagementFromWire(raw["engagement"]);
 	}
-	spec.maxReviewRetries = optionalNumber(raw, "max_review_retries") ?? DEFAULT_MAX_RETRIES;
+	spec.maxReviewRetries =
+		wire.optionalNumber(raw, "max_review_retries") ?? DEFAULT_MAX_RETRIES;
 
-	const tasks = raw["tasks"];
+	const tasks = wire.stringArray(raw, "tasks");
 	if (tasks === undefined) {
 		throw new Error("invalid workflow TOML: missing `tasks`");
 	}
-	if (!Array.isArray(tasks) || tasks.some((item) => typeof item !== "string")) {
-		throw new Error("invalid workflow TOML: `tasks` must be an array of strings");
-	}
-	spec.tasks = tasks as string[];
+	spec.tasks = tasks;
 
 	return spec;
 }

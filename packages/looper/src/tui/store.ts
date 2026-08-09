@@ -5,9 +5,12 @@
 // Rendering is React/Ink; this store is framework-free and views subscribe
 // through `subscribe`/`version`.
 
-import { writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 import type { AgentEvent } from "../agent/types.ts";
+import { lintLoopToml, type LoopLintResult } from "../agent/verify.ts";
 import * as checkpoint from "../checkpoint.ts";
 import { engagementLabel } from "../engagement.ts";
 import {
@@ -17,6 +20,7 @@ import {
 	RunState,
 	statePathFor,
 	type Command,
+	type EnginePlatform,
 	type NodePhase,
 	type NodeStatus,
 	type RunEvent,
@@ -31,15 +35,37 @@ import {
 	type Variable,
 } from "../tree.ts";
 import { Channel } from "../util/channel.ts";
+import {
+	LoopAssistant,
+	type LoopControlAction,
+	type LoopFileSnapshot,
+	type LoopMonitorSnapshot,
+} from "./assistant.ts";
 import * as graph from "./graph.ts";
 import { type Key } from "./keys.ts";
 import type { Rect } from "./graph.ts";
+import {
+	contextMenuHit,
+	contextMenuInner,
+	isLeftMousePress,
+	isMouseMotion,
+	isRightMousePress,
+	mouseHasShift,
+	mouseWheelDelta,
+	mouseWheelDirection,
+	type TerminalMouseEvent,
+} from "./mouse.ts";
 
 export type Mode = "editor" | "runner" | "review";
 
 export type EditMode = "normal" | "insert";
 
-export type Field = "prompt" | "title" | "variable-name" | "variable-prompt";
+export type Field =
+	| "prompt"
+	| "title"
+	| "review-instructions"
+	| "variable-name"
+	| "variable-prompt";
 
 export function fieldIsVariable(field: Field): boolean {
 	return field === "variable-name" || field === "variable-prompt";
@@ -54,6 +80,8 @@ export function fieldToggle(field: Field): Field {
 		case "prompt":
 			return "title";
 		case "title":
+			return "prompt";
+		case "review-instructions":
 			return "prompt";
 		case "variable-name":
 			return "variable-prompt";
@@ -75,7 +103,10 @@ export interface Transcript {
 }
 
 /** Inline autocomplete state. */
-export type PickerKind = { kind: "blocker" } | { kind: "variable"; start: number };
+export type PickerKind =
+	| { kind: "blocker" }
+	| { kind: "remove-blocker" }
+	| { kind: "variable"; start: number };
 
 export type PickerItem = { kind: "blocker"; blocker: Blocker } | { kind: "variable"; name: string };
 
@@ -84,6 +115,32 @@ export interface Picker {
 	query: string;
 	matches: PickerItem[];
 	index: number;
+}
+
+/** Commands exposed by the node context menu and dispatched through editor.ts. */
+export type EditorAction =
+	| "edit-title"
+	| "edit-prompt"
+	| "edit-review-instructions"
+	| "add-root"
+	| "add-child"
+	| "add-sibling"
+	| "add-parent"
+	| "add-goto"
+	| "add-if"
+	| "add-switch"
+	| "delete-node"
+	| "delete-children"
+	| "add-blocker"
+	| "remove-blocker"
+	| "run-here"
+	| "copy-prompt";
+
+export interface ContextMenu {
+	anchor: [number, number];
+	items: EditorAction[];
+	index: number;
+	scroll: number;
 }
 
 export interface EditorState {
@@ -180,8 +237,11 @@ export class RunView {
 export interface ModeHandlers {
 	editorOnKey(app: App, key: Key): void;
 	editorPaste(app: App, text: string): void;
+	editorCommitActiveEdit(app: App): boolean;
+	editorExecuteAction(app: App, action: EditorAction): void;
 	reviewOnKey(app: App, key: Key): void;
 	reviewOnPaste(app: App, text: string): void;
+	reviewOnMouseWheel(app: App, wheel: number, x: number, y: number, horizontal: boolean): void;
 }
 
 export class App {
@@ -197,6 +257,8 @@ export class App {
 	 * native terminal selection/copy stays clean.
 	 */
 	selectMode = false;
+	/** Plain-text surface exposed while terminal mouse capture is disabled. */
+	selectTarget: "node" | "output" = "node";
 	selectScroll = 0;
 	status = "ready";
 	editor: EditorState = defaultEditorState();
@@ -204,11 +266,18 @@ export class App {
 	runView: RunView;
 	transcript: Transcript[] = [];
 	transcriptScroll = 0;
+	/** Visual rows down inside the selected inspector field. */
+	detailScroll = 0;
+	private detailScrollLimit = 0;
+	/** First visible item in the variables list. */
+	variablesScroll = 0;
 	/** Review-mode state; owned and shaped by tui/review. */
 	review: unknown;
 	checkpoint: checkpoint.Checkpoint | undefined;
 	restoreModal = false;
 	quitConfirmModal = false;
+	/** Context-sensitive actions opened with the secondary mouse button. */
+	contextMenu: ContextMenu | undefined;
 	/** When set, the runner is capturing a steering message for `selected`. */
 	steer: string | undefined;
 	/**
@@ -228,21 +297,54 @@ export class App {
 	/** When the current run started (ms), for the total elapsed timer. */
 	private runStarted: number | undefined;
 	quit = false;
+	/** Pi-powered assistant shown in the dedicated far-right panel. */
+	assistant: LoopAssistant;
+
+	/** Last exact disk contents and matching in-memory tree, for conflict-safe hot reload. */
+	private lastDiskText: string | undefined;
+	private lastSyncedTreeToml: string;
+	private rejectedDiskText: string | undefined;
+	private deferredDiskText: string | undefined;
+	private activityCursor = 0;
+	/** Fixed read scope for the assistant; loop edits cannot expand it later. */
+	private readonly assistantProjectRoot: string;
+	private readonly runPlatform: EnginePlatform | undefined;
 
 	private handlers: ModeHandlers | undefined;
 	private listeners = new Set<() => void>();
 	version = 0;
 
-	constructor(tree: Tree, path: string | undefined, defaultAgent: AgentKind, startInRunner: boolean) {
+	constructor(
+		tree: Tree,
+		path: string | undefined,
+		defaultAgent: AgentKind,
+		startInRunner: boolean,
+		runPlatform?: EnginePlatform,
+	) {
 		this.tree = tree;
-		this.path = path;
+		this.path = path !== undefined ? resolve(path) : undefined;
 		this.defaultAgent = defaultAgent;
+		this.runPlatform = runPlatform;
+		this.assistantProjectRoot = resolve(tree.cwd);
 		this.selected = tree.nodes[0]?.id;
 		this.selectedVariable = tree.variables.length > 0 ? 0 : undefined;
 		this.runView = new RunView(tree);
+		this.lastSyncedTreeToml = tree.toToml();
+		if (this.path !== undefined && existsSync(this.path)) {
+			try {
+				this.lastDiskText = readFileSync(this.path, "utf8");
+			} catch {
+				// A later save/read reports the actionable filesystem error.
+			}
+		}
+		this.assistant = new LoopAssistant(this);
 		if (startInRunner) {
 			void this.startRun();
 		}
+	}
+
+	dispose(): void {
+		this.stopRun();
 	}
 
 	/** Register the editor/review key handlers (called once at TUI startup). */
@@ -292,6 +394,21 @@ export class App {
 		if (inner.width === 0 || inner.height === 0) return undefined;
 		const areas = graph.nodeAreas(inner, layout, this.tree.nodes, this.showTitles);
 		return [inner, areas];
+	}
+
+	/** Hit-test a visible graph card using the same layout and scroll as rendering. */
+	nodeAt(x: number, y: number): NodeId | undefined {
+		const geometry = this.graphGeometry();
+		if (geometry === undefined) return undefined;
+		const [viewport, areas] = geometry;
+		if (!graph.rectContains(viewport, x, y)) return undefined;
+		const virtualX = x - viewport.x + this.graphScroll[0];
+		const virtualY = y - viewport.y + this.graphScroll[1];
+		for (const node of this.tree.nodes) {
+			const area = areas.get(node.id);
+			if (area !== undefined && graph.rectContains(area, virtualX, virtualY)) return node.id;
+		}
+		return undefined;
 	}
 
 	/** Scroll the graph by a signed cell delta, clamped to the content bounds. */
@@ -361,6 +478,14 @@ export class App {
 			this.quitConfirmKey(key);
 			return;
 		}
+		if (this.contextMenu !== undefined) {
+			this.contextMenuKey(key);
+			return;
+		}
+		if (this.assistant.focused) {
+			this.assistant.onKey(key);
+			return;
+		}
 		if (key.ctrl && key.name === "c") {
 			this.requestQuit();
 			return;
@@ -375,6 +500,17 @@ export class App {
 		}
 		if (this.selectMode) {
 			this.selectKey(key);
+			return;
+		}
+		if (
+			key.name === "A" &&
+			(this.mode === "runner" ||
+				(this.mode === "editor" &&
+					this.editor.mode === "normal" &&
+					this.editor.pending === undefined &&
+					this.editor.picker === undefined))
+		) {
+			this.assistant.focus();
 			return;
 		}
 		switch (this.mode) {
@@ -392,7 +528,9 @@ export class App {
 
 	/** Paste lands in the active text field; ignored outside insert/steer input. */
 	onPaste(text: string): void {
-		if (this.steer !== undefined) {
+		if (this.assistant.focused) {
+			this.assistant.onPaste(text);
+		} else if (this.steer !== undefined) {
 			this.steer += text.replace(/[\n\r]+$/, "");
 		} else if (this.mode === "editor" && this.editor.mode === "insert") {
 			this.handlers?.editorPaste(this, text);
@@ -401,14 +539,211 @@ export class App {
 		}
 	}
 
-	enterSelectMode(): void {
+	/** Dispatch decoded terminal mouse input through the active modal and pane geometry. */
+	onMouse(event: TerminalMouseEvent): void {
+		if (this.quitConfirmModal || this.restoreModal || this.selectMode) return;
+		if (this.contextMenu !== undefined) {
+			this.handleContextMenuMouse(event);
+			return;
+		}
+		// The picker is modal. Context actions such as add/remove blocker open it,
+		// and it remains keyboard-driven just like the rest of the Bun picker.
+		if (this.editor.picker !== undefined) return;
+
+		const { x, y } = event;
+		if (isRightMousePress(event) && this.mode === "editor") {
+			if (!this.handlers?.editorCommitActiveEdit(this)) return;
+			if (this.assistant.focused) this.assistant.blur();
+			const areas = graph.screenLayout(this.viewportRect, this.tree.variables.length);
+			const id = this.nodeAt(x, y);
+			if (id !== undefined) {
+				this.selected = id;
+				this.detailScroll = 0;
+				this.editor.field = "prompt";
+				this.follow = false;
+				this.openNodeContextMenu(x, y);
+			} else if (this.selected !== undefined && graph.rectContains(areas.side, x, y)) {
+				this.openNodeContextMenu(x, y);
+			} else if (graph.rectContains(areas.graphInner, x, y)) {
+				this.contextMenu = {
+					anchor: [x, y],
+					items: ["add-root"],
+					index: 0,
+					scroll: 0,
+				};
+			}
+			return;
+		}
+
+		const wheel = mouseWheelDelta(event);
+		if (wheel !== undefined) {
+			const shiftedHorizontal = mouseHasShift(event) && wheel.dx === 0;
+			const horizontal = wheel.dx !== 0 || shiftedHorizontal;
+			const direction = wheel.dx !== 0 ? wheel.dx : wheel.dy;
+			if (this.mode === "review") {
+				this.handlers?.reviewOnMouseWheel(this, direction, x, y, horizontal);
+				return;
+			}
+			const areas = graph.screenLayout(this.viewportRect, this.tree.variables.length);
+			if (graph.rectContains(areas.assistant, x, y)) {
+				if (!horizontal) this.assistant.scrollBy(wheel.dy * -3);
+			} else if (graph.rectContains(areas.graphInner, x, y)) {
+				if (horizontal) this.scrollGraph(direction * 3, 0);
+				else this.scrollGraph(0, wheel.dy * 3);
+			} else if (this.mode === "runner" && graph.rectContains(areas.transcript, x, y)) {
+				if (!horizontal) this.scrollTranscript(wheel.dy * -3);
+			} else if (graph.rectContains(areas.variables, x, y)) {
+				if (!horizontal) this.scrollVariables(wheel.dy * 3);
+			} else if (graph.rectContains(areas.side, x, y)) {
+				if (!horizontal) this.scrollDetail(wheel.dy * 3);
+			}
+			return;
+		}
+
+		if (this.mode === "runner" && (isLeftMousePress(event) || isRightMousePress(event))) {
+			const transcript = graph.screenLayout(
+				this.viewportRect,
+				this.tree.variables.length,
+			).transcript;
+			if (graph.rectContains(transcript, x, y)) {
+				this.enterSelectMode("output");
+				return;
+			}
+		}
+
+		if (!isLeftMousePress(event)) return;
+		const assistantVisible =
+			this.mode !== "review" &&
+			!this.quitConfirmModal &&
+			!this.restoreModal &&
+			!this.selectMode &&
+			this.editor.picker === undefined;
+		if (assistantVisible) {
+			const area = graph.screenLayout(this.viewportRect, this.tree.variables.length).assistant;
+			if (graph.rectContains(area, x, y)) {
+				this.assistant.focus();
+				return;
+			}
+		}
+		if (this.assistant.focused) this.assistant.blur();
+
+		const id = this.nodeAt(x, y);
+		if (id !== undefined && this.handlers?.editorCommitActiveEdit(this) !== false) {
+			this.selected = id;
+			this.detailScroll = 0;
+			this.editor.field = "prompt";
+			this.transcriptScroll = 0;
+			this.follow = false;
+		}
+	}
+
+	/** Backward-compatible helper used by assistant focus tests. */
+	onMouseClick(x: number, y: number): void {
+		this.onMouse({ buttonCode: 0, x, y, pressed: true });
+	}
+
+	private openNodeContextMenu(x: number, y: number): void {
+		const node = this.selectedNode();
+		if (node === undefined) return;
+		const items: EditorAction[] = ["edit-title", "edit-prompt"];
+		if (node.blockType === "prompt") items.push("edit-review-instructions");
+		items.push(
+			"add-child",
+			"add-sibling",
+			"add-parent",
+			"add-goto",
+			"add-if",
+			"add-switch",
+			"delete-node",
+			"delete-children",
+			"add-blocker",
+			"remove-blocker",
+			"run-here",
+			"copy-prompt",
+		);
+		this.contextMenu = { anchor: [x, y], items, index: 0, scroll: 0 };
+	}
+
+	private handleContextMenuMouse(event: TerminalMouseEvent): void {
+		const menu = this.contextMenu;
+		if (menu === undefined) return;
+		const inner = contextMenuInner(this.viewportRect, menu.anchor, menu.items.length);
+		const wheel = mouseWheelDirection(event);
+		if (wheel !== undefined) {
+			this.stepContextMenu(wheel);
+			return;
+		}
+		const offset = contextMenuHit(inner, event.x, event.y);
+		if (isMouseMotion(event)) {
+			if (offset !== undefined) {
+				const index = menu.scroll + offset;
+				if (index < menu.items.length) menu.index = index;
+			}
+			return;
+		}
+		if (!isLeftMousePress(event)) return;
+		if (offset === undefined) {
+			this.contextMenu = undefined;
+			this.setStatus("node actions canceled");
+			return;
+		}
+		const action = menu.items[menu.scroll + offset];
+		this.contextMenu = undefined;
+		if (action !== undefined) this.handlers?.editorExecuteAction(this, action);
+	}
+
+	private contextMenuKey(key: Key): void {
+		if (key.ctrl && key.name === "c") {
+			this.contextMenu = undefined;
+			this.setStatus("node actions canceled");
+			return;
+		}
+		switch (key.name) {
+			case "esc":
+				this.contextMenu = undefined;
+				this.setStatus("node actions canceled");
+				break;
+			case "up":
+			case "k":
+				this.stepContextMenu(-1);
+				break;
+			case "down":
+			case "j":
+				this.stepContextMenu(1);
+				break;
+			case "enter": {
+				const action = this.contextMenu?.items[this.contextMenu.index];
+				this.contextMenu = undefined;
+				if (action !== undefined) this.handlers?.editorExecuteAction(this, action);
+				break;
+			}
+		}
+	}
+
+	private stepContextMenu(delta: number): void {
+		const menu = this.contextMenu;
+		if (menu === undefined || menu.items.length === 0) return;
+		menu.index = Math.min(menu.items.length - 1, Math.max(0, menu.index + delta));
+		const inner = contextMenuInner(this.viewportRect, menu.anchor, menu.items.length);
+		const visible = Math.max(1, inner.height);
+		if (menu.index < menu.scroll) menu.scroll = menu.index;
+		if (menu.index >= menu.scroll + visible) menu.scroll = menu.index + 1 - visible;
+	}
+
+	enterSelectMode(target: "node" | "output" = this.mode === "runner" ? "output" : "node"): void {
 		if (this.selected === undefined) {
 			this.setStatus("nothing to select");
 			return;
 		}
+		this.selectTarget = target;
+		if (target === "output") this.follow = false;
 		this.selectMode = true;
 		this.selectScroll = 0;
-		this.setStatus("select: native terminal copy · ↑/↓ scroll · Esc exit");
+		this.setStatus(
+			target === "output"
+				? "select output: drag with the mouse · Cmd/Ctrl+C copy · Esc exit"
+				: "select: native terminal copy · ↑/↓ scroll · Esc exit",
+		);
 	}
 
 	private selectKey(key: Key): void {
@@ -443,6 +778,12 @@ export class App {
 	selectText(): string {
 		const node = this.selectedNode();
 		if (node === undefined) return "";
+		if (this.selectTarget === "output") {
+			const output = this.transcript
+				.filter((entry) => entry.node === node.id)
+				.map((entry) => entry.text);
+			return output.length === 0 ? "No output for this node." : output.join("\n");
+		}
 		let out = `id: ${node.id}\n`;
 		if (node.title !== undefined) {
 			out += `title: ${node.title}\n`;
@@ -498,11 +839,10 @@ export class App {
 				this.interruptRun();
 				break;
 			case "R":
-				if (this.selected !== undefined) {
-					this.sendCommand({ kind: "retry", id: this.selected });
-					this.runView.resetVariables(this.tree);
-					this.setStatus("retrying node");
-				}
+				this.startSelectedNodeNow();
+				break;
+			case "F":
+				this.toggleCodexFast();
 				break;
 			case "s":
 				this.beginSteer();
@@ -553,6 +893,35 @@ export class App {
 				this.moveSelection("right");
 				break;
 		}
+	}
+
+	/** Start the selected node through the live engine, regardless of blockers. */
+	private startSelectedNodeNow(): void {
+		const id = this.selected;
+		if (id === undefined) {
+			this.setStatus("select a node to start");
+			return;
+		}
+		if (this.run === undefined) {
+			this.setStatus("no live run; use rn or rr in the editor first");
+			return;
+		}
+		if (this.statusOf(id) === "running") {
+			this.setStatus(`node ${id} is already running`);
+			return;
+		}
+		this.sendCommand({ kind: "start-node", id });
+		this.runView.resetVariables(this.tree);
+		this.setStatus(`starting node ${id} from current position`);
+	}
+
+	/** Toggle the tree setting used to construct future Codex turns. */
+	toggleCodexFast(): void {
+		this.recordUndo();
+		const enabled = !this.tree.agentConfigs.codex.fast;
+		this.tree.agentConfigs.codex.fast = enabled;
+		if (this.run !== undefined) this.syncLiveRunTree();
+		this.setStatus(`Codex Fast mode ${enabled ? "on" : "off"}`);
 	}
 
 	/** Open the steer input for the selected node, if it is currently running. */
@@ -780,12 +1149,18 @@ export class App {
 			this.invalidate();
 		};
 		const defaultAgent = this.defaultAgent;
-		void (planFirst
-			? runPlanned(tree, defaultAgent, state, events, commands, false, sidecar)
-			: runTree(tree, defaultAgent, state, events, commands, false, sidecar));
+		const running = planFirst
+			? runPlanned(tree, defaultAgent, state, events, commands, false, sidecar, this.runPlatform)
+			: runTree(tree, defaultAgent, state, events, commands, false, sidecar, this.runPlatform);
+		void running.catch((error) => {
+			this.onRunEvent({ kind: "notice", text: `run failed: ${errorText(error)}` });
+			this.onRunEvent({ kind: "idle" });
+			this.invalidate();
+		});
 
 		this.run = { commands };
 		this.mode = "runner";
+		this.bumpActivity();
 		this.setStatus(`${statusPrefix} · ${checkpointMessage}`);
 		this.invalidate();
 	}
@@ -795,6 +1170,7 @@ export class App {
 		this.run = undefined;
 		if (handle !== undefined) {
 			handle.commands.send({ kind: "quit" });
+			this.bumpActivity();
 		}
 	}
 
@@ -933,6 +1309,7 @@ export class App {
 				break;
 			}
 		}
+		this.bumpActivity();
 	}
 
 	private onAgentEvent(id: NodeId, event: AgentEvent): void {
@@ -964,6 +1341,10 @@ export class App {
 			case "error":
 				text = event.text;
 				kind = "error";
+				break;
+			case "input-request":
+				text = `input required: ${event.request.questions.map((question) => question.prompt).join(" / ")}`;
+				kind = "system";
 				break;
 		}
 		this.pushLine(id, text, kind);
@@ -1028,11 +1409,266 @@ export class App {
 			return;
 		}
 		try {
-			writeFileSync(path, this.tree.toToml());
+			const toml = this.tree.toToml();
+			atomicWrite(path, toml);
+			this.lastDiskText = toml;
+			this.lastSyncedTreeToml = toml;
+			this.rejectedDiskText = undefined;
+			this.deferredDiskText = undefined;
+			this.bumpActivity();
 			this.setStatus(`saved ${path}`);
 		} catch (error) {
 			this.setStatus(`save failed: ${errorText(error)}`);
 		}
+	}
+
+	// --- loop assistant and file hot reload --------------------------------
+
+	activeLoopPath(): string | undefined {
+		return this.path;
+	}
+
+	loopCwd(): string {
+		return this.assistantProjectRoot;
+	}
+
+	assistantContext(): string {
+		const selected = this.selectedNode();
+		const selectedText =
+			selected === undefined
+				? "none"
+				: `${selected.id}${selected.title !== undefined ? ` (${selected.title})` : ""}`;
+		return [
+			`mode: ${this.mode}`,
+			`selected node: ${selectedText}`,
+			`run active: ${this.hasInFlightWork() ? "yes" : "no"}`,
+			`status: ${this.status}`,
+			`nodes: ${this.tree.nodes.length}`,
+			`variables: ${this.tree.variables.map((variable) => `%${variable.name}`).join(", ") || "none"}`,
+		].join("\n");
+	}
+
+	/** Save an unnamed loop and return the active path. */
+	private ensureActiveLoopFile(): string {
+		if (this.path === undefined) {
+			let candidate = join(this.tree.cwd, "looper.toml");
+			for (let suffix = 2; existsSync(candidate); suffix++) {
+				candidate = join(this.tree.cwd, `looper-${suffix}.toml`);
+			}
+			this.path = resolve(candidate);
+		}
+		return this.path;
+	}
+
+	readLoopFile(): LoopFileSnapshot {
+		this.pollLoopFile();
+		if (this.deferredDiskText !== undefined) {
+			throw new Error("the loop has conflicting UI and disk edits; save or undo the UI edits first");
+		}
+		if (this.rejectedDiskText !== undefined) {
+			throw new Error("the active loop file is invalid on disk; fix it before the assistant writes");
+		}
+		const path = this.ensureActiveLoopFile();
+		const toml = this.tree.toToml();
+		// The assistant must see the exact current UI state. This also creates an
+		// unnamed loop immediately, as promised by read_loop.
+		if (!existsSync(path) || this.lastDiskText !== toml) {
+			atomicWrite(path, toml);
+			this.lastDiskText = toml;
+			this.lastSyncedTreeToml = toml;
+			this.rejectedDiskText = undefined;
+			this.deferredDiskText = undefined;
+			this.bumpActivity();
+			this.setStatus(`assistant opened ${path}`);
+		}
+		return this.fileSnapshot(path, toml);
+	}
+
+	lintLoopFile(toml: string): Promise<LoopLintResult> {
+		return lintLoopToml(toml);
+	}
+
+	writeLoopFile(toml: string, expectedRevision: string): LoopFileSnapshot {
+		const current = this.readLoopFile();
+		if (current.revision !== expectedRevision) {
+			throw new Error(
+				`stale loop revision: expected ${expectedRevision}, current is ${current.revision}; call read_loop again`,
+			);
+		}
+		let incoming: Tree;
+		try {
+			incoming = Tree.fromToml(toml);
+		} catch (error) {
+			throw new Error(`loop was not written: ${errorText(error)}`);
+		}
+		this.assertLiveReloadSafe(incoming);
+		const normalized = incoming.toToml();
+		atomicWrite(current.path, normalized);
+		this.applyReloadedTree(incoming, normalized);
+		this.setStatus(`assistant updated ${current.path}`);
+		return this.fileSnapshot(current.path, normalized);
+	}
+
+	/** Polling entry point used by the Ink root. Never replaces unsaved UI edits. */
+	pollLoopFile(): void {
+		const path = this.path;
+		if (path === undefined || !existsSync(path)) return;
+		let disk: string;
+		try {
+			disk = readFileSync(path, "utf8");
+		} catch (error) {
+			this.setStatus(`hot reload failed: ${errorText(error)}`);
+			return;
+		}
+		if (disk === this.lastDiskText || disk === this.rejectedDiskText) return;
+
+		const localChanged = this.tree.toToml() !== this.lastSyncedTreeToml;
+		if (localChanged) {
+			if (disk !== this.deferredDiskText) {
+				this.deferredDiskText = disk;
+				this.setStatus("loop changed on disk; save or undo local edits before hot reload");
+				this.invalidate();
+			}
+			return;
+		}
+
+		let incoming: Tree;
+		try {
+			incoming = Tree.fromToml(disk);
+			this.assertLiveReloadSafe(incoming);
+		} catch (error) {
+			this.rejectedDiskText = disk;
+			this.setStatus(`hot reload rejected: ${errorText(error)}`);
+			this.invalidate();
+			return;
+		}
+		this.applyReloadedTree(incoming, disk);
+		this.setStatus(`reloaded ${path}`);
+		this.invalidate();
+	}
+
+	loopMonitorSnapshot(recent = 30): LoopMonitorSnapshot {
+		return {
+			cursor: this.activityCursor,
+			active: this.hasInFlightWork(),
+			mode: this.mode,
+			status: this.status,
+			path: this.path,
+			nodes: this.tree.nodes.map((node) => ({
+				id: node.id,
+				title: node.title,
+				status: this.statusOf(node.id),
+				phase: this.runView.phases.get(node.id),
+				branch: this.runView.branches.get(node.id),
+			})),
+			variables: [...this.runView.variables].map(([name, value]) => ({ name, value })),
+			recentTranscript: this.transcript.slice(-Math.max(0, recent)).map((line) => ({
+				node: line.node,
+				kind: line.kind,
+				text: line.text,
+			})),
+		};
+	}
+
+	waitForLoopUpdate(
+		afterCursor: number,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<LoopMonitorSnapshot> {
+		if (this.activityCursor > afterCursor) return Promise.resolve(this.loopMonitorSnapshot());
+		if (signal?.aborted) return Promise.reject(new Error("monitoring aborted"));
+		return new Promise((resolveWait, reject) => {
+			let settled = false;
+			const finish = (error?: Error) => {
+				if (settled) return;
+				settled = true;
+				clearInterval(interval);
+				clearTimeout(timeout);
+				signal?.removeEventListener("abort", abort);
+				if (error !== undefined) reject(error);
+				else resolveWait(this.loopMonitorSnapshot());
+			};
+			const abort = () => finish(new Error("monitoring aborted"));
+			const interval = setInterval(() => {
+				if (this.activityCursor > afterCursor) finish();
+			}, 100);
+			const timeout = setTimeout(() => finish(), Math.min(30000, Math.max(100, timeoutMs)));
+			signal?.addEventListener("abort", abort, { once: true });
+		});
+	}
+
+	async controlLoop(action: LoopControlAction, nodeId?: string): Promise<LoopMonitorSnapshot> {
+		switch (action) {
+			case "start":
+				await this.startRun();
+				break;
+			case "start_now":
+				await this.startRunNow();
+				break;
+			case "pause":
+				this.interruptRun();
+				break;
+			case "retry":
+				if (nodeId === undefined || this.tree.get(nodeId) === undefined) {
+					throw new Error(`cannot retry unknown node ${nodeId ?? "(missing)"}`);
+				}
+				this.sendCommand({ kind: "retry", id: nodeId });
+				this.runView.resetVariables(this.tree);
+				this.setStatus(`retrying node ${nodeId}`);
+				break;
+			case "integrate":
+				this.sendCommand({ kind: "integrate" });
+				this.setStatus("integrating branches");
+				break;
+		}
+		this.bumpActivity();
+		this.invalidate();
+		return this.loopMonitorSnapshot();
+	}
+
+	private fileSnapshot(path: string, toml: string): LoopFileSnapshot {
+		return {
+			path,
+			revision: revision(toml),
+			toml,
+			summary: `${this.tree.nodes.length} nodes, ${this.tree.variables.length} variables`,
+		};
+	}
+
+	private applyReloadedTree(tree: Tree, diskText: string): void {
+		const selected = this.selected;
+		this.tree = tree;
+		this.selected = selected !== undefined && tree.get(selected) !== undefined ? selected : tree.nodes[0]?.id;
+		this.clampSelectedVariable();
+		this.runView.retainExisting(tree);
+		this.lastDiskText = diskText;
+		this.lastSyncedTreeToml = tree.toToml();
+		this.rejectedDiskText = undefined;
+		this.deferredDiskText = undefined;
+		this.graphScroll = [0, 0];
+		this.syncLiveRunTree();
+		this.bumpActivity();
+	}
+
+	private assertLiveReloadSafe(incoming: Tree): void {
+		if (this.run === undefined || !this.hasInFlightWork()) return;
+		if (JSON.stringify(incoming.variables) !== JSON.stringify(this.tree.variables)) {
+			throw new Error("cannot change variables while a run is active; pause the run first");
+		}
+		for (const node of this.tree.nodes) {
+			if (!this.nodeStarted(node.id)) continue;
+			const replacement = incoming.get(node.id);
+			if (replacement === undefined) {
+				throw new Error(`cannot remove started node ${node.id}; pause the run first`);
+			}
+			if (JSON.stringify(replacement) !== JSON.stringify(node)) {
+				throw new Error(`cannot change started node ${node.id}; pause the run first`);
+			}
+		}
+	}
+
+	private bumpActivity(): void {
+		this.activityCursor += 1;
 	}
 
 	moveSelection(dir: Dir): void {
@@ -1072,6 +1708,7 @@ export class App {
 		}
 		if (best !== undefined) {
 			this.selected = best[0];
+			this.detailScroll = 0;
 			if (fieldIsVariable(this.editor.field)) {
 				this.editor.field = "prompt";
 			}
@@ -1085,6 +1722,38 @@ export class App {
 		return this.selectedVariable !== undefined
 			? this.tree.variables[this.selectedVariable]
 			: undefined;
+	}
+
+	/** The renderer owns wrapping, so it reports the current exact inspector limit. */
+	setDetailScrollLimit(limit: number): void {
+		this.detailScrollLimit = Math.max(0, limit);
+		this.detailScroll = Math.min(this.detailScroll, this.detailScrollLimit);
+	}
+
+	scrollDetail(delta: number): void {
+		this.detailScroll = Math.min(
+			this.detailScrollLimit,
+			Math.max(0, this.detailScroll + delta),
+		);
+	}
+
+	scrollVariables(delta: number): void {
+		const area = graph.screenLayout(this.viewportRect, this.tree.variables.length).variables;
+		const visible = Math.max(1, area.height - 2);
+		const max = Math.max(0, this.tree.variables.length - visible);
+		this.variablesScroll = Math.min(max, Math.max(0, this.variablesScroll + delta));
+	}
+
+	scrollSelectedVariableIntoView(): void {
+		const selected = this.selectedVariable;
+		if (selected === undefined) return;
+		const area = graph.screenLayout(this.viewportRect, this.tree.variables.length).variables;
+		const visible = Math.max(1, area.height - 2);
+		if (selected < this.variablesScroll) this.variablesScroll = selected;
+		if (selected >= this.variablesScroll + visible) {
+			this.variablesScroll = selected + 1 - visible;
+		}
+		this.scrollVariables(0);
 	}
 
 	resetVariableEvaluations(): void {
@@ -1158,4 +1827,23 @@ function transcriptVisualRows(text: string, width: number): number {
 		rows += Math.ceil(chars / effective);
 	}
 	return rows;
+}
+
+function revision(text: string): string {
+	return createHash("sha256").update(text).digest("hex").slice(0, 12);
+}
+
+/** Replace one file without exposing a partially-written TOML to the poller. */
+function atomicWrite(path: string, text: string): void {
+	const temporary = join(
+		dirname(path),
+		`.${path.split("/").at(-1) ?? "looper"}.${process.pid}.${Date.now()}.tmp`,
+	);
+	try {
+		writeFileSync(temporary, text);
+		renameSync(temporary, path);
+	} catch (error) {
+		if (existsSync(temporary)) unlinkSync(temporary);
+		throw error;
+	}
 }

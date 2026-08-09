@@ -45,9 +45,11 @@ export const PROMPT_INDENT = 2;
  * keeps the drawn regions and the scroll targets from drifting apart.
  */
 export interface ScreenAreas {
-	/** Outer area of the bordered graph block. */
+	/** Outer workspace frame containing both the graph and its inspector. */
+	workspace: Rect;
+	/** Borderless graph canvas inside the workspace frame. */
 	graph: Rect;
-	/** Inside the graph border — where cards are drawn. */
+	/** Graph card viewport; identical to graph now that the workspace owns the border. */
 	graphInner: Rect;
 	/** Right-panel top section, used whole for the detail pane in the editor. */
 	side: Rect;
@@ -57,6 +59,8 @@ export interface ScreenAreas {
 	transcript: Rect;
 	/** Bottom variable panel. */
 	variables: Rect;
+	/** Dedicated Pi assistant panel at the extreme right of the screen. */
+	assistant: Rect;
 	footer: Rect;
 	status: Rect;
 }
@@ -71,12 +75,35 @@ export function screenLayout(area: Rect, variableCount: number): ScreenAreas {
 	const footer: Rect = { x: area.x, y: area.y + mainHeight, width: area.width, height: 1 };
 	const status: Rect = { x: area.x, y: area.y + mainHeight + 1, width: area.width, height: 1 };
 
-	const graphWidth = Math.floor((main.width * 58) / 100);
-	const graph: Rect = { x: main.x, y: main.y, width: graphWidth, height: main.height };
+	// Reserve a true third column for the assistant, then retain the established
+	// graph/detail proportion in the remaining workspace.
+	const assistantWidth =
+		main.width < 40
+			? Math.floor(main.width / 3)
+			: Math.min(
+					Math.max(18, Math.floor((main.width * 31) / 100)),
+					Math.max(0, main.width - 30),
+				);
+	const workWidth = Math.max(0, main.width - assistantWidth);
+	const workspace: Rect = { x: main.x, y: main.y, width: workWidth, height: main.height };
+	const workInner = innerRect(workspace);
+	const graphWidth = Math.floor((workInner.width * 58) / 100);
+	const graph: Rect = {
+		x: workInner.x,
+		y: workInner.y,
+		width: graphWidth,
+		height: workInner.height,
+	};
 	const side: Rect = {
-		x: main.x + graphWidth,
+		x: workInner.x + graphWidth,
+		y: workInner.y,
+		width: workInner.width - graphWidth,
+		height: workInner.height,
+	};
+	const assistant: Rect = {
+		x: main.x + workWidth,
 		y: main.y,
-		width: main.width - graphWidth,
+		width: assistantWidth,
 		height: main.height,
 	};
 
@@ -100,12 +127,14 @@ export function screenLayout(area: Rect, variableCount: number): ScreenAreas {
 	};
 
 	return {
+		workspace,
 		graph,
-		graphInner: innerRect(graph),
+		graphInner: graph,
 		side: sideTop,
 		runnerDetail,
 		transcript,
 		variables,
+		assistant,
 		footer,
 		status,
 	};

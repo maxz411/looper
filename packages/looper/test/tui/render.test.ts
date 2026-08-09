@@ -1,7 +1,10 @@
-// Tests for the pure canvas and text helpers behind the Ink view layer.
+// Tests for the Ink view layer and its canvas/text helpers.
 
 import { describe, expect, test } from "bun:test";
+import { renderToString } from "ink";
+import React from "react";
 
+import { newNode, Tree } from "../../src/tree.ts";
 import {
 	Canvas,
 	centeredRect,
@@ -18,6 +21,100 @@ import {
 	styleEq,
 	visualRows,
 } from "../../src/tui/components/canvas.ts";
+import { screenLayout } from "../../src/tui/graph.ts";
+import { Screen } from "../../src/tui/render.tsx";
+import { App } from "../../src/tui/store.ts";
+import {
+	DASHBOARD_BAR_BACKGROUND,
+	modeBarBackground,
+} from "../../src/tui/theme.ts";
+
+describe("mode bar colors", () => {
+	test("dashboard, editor, runner, and review are visually distinct", () => {
+		const colors = [
+			DASHBOARD_BAR_BACKGROUND,
+			modeBarBackground("editor"),
+			modeBarBackground("runner"),
+			modeBarBackground("review"),
+		];
+		expect(new Set(colors).size).toBe(colors.length);
+	});
+});
+
+describe("node detail agent settings", () => {
+	test("shows the effective model, effort, fallbacks, and execution settings", () => {
+		const tree = new Tree();
+		tree.nodes.push({ ...newNode("1"), agent: "claude", prompt: "ship it" });
+		tree.agentConfigs.claude = {
+			model: "claude-opus",
+			effort: "high",
+			fallbackModels: ["claude-sonnet", "claude-haiku"],
+		};
+		tree.sandbox = "read-only";
+		tree.worktrees = false;
+		const app = new App(tree, undefined, "codex", false);
+		app.setViewport({ x: 0, y: 0, width: 120, height: 40 });
+
+		const output = renderToString(React.createElement(Screen, { app }), { columns: 120 });
+
+		expect(output).toContain("agent: claude");
+		expect(output).toContain("model: claude-opus");
+		expect(output).toContain("effort: high");
+		expect(output).toContain("fast: unsupported");
+		expect(output).toContain("fallbacks: claude-sonnet,");
+		expect(output).toContain("claude-haiku");
+		expect(output).toContain("sandbox: read-only");
+		expect(output).toContain("worktrees: off");
+	});
+
+	test("makes inherited defaults and unsupported effort explicit", () => {
+		const tree = new Tree();
+		tree.nodes.push({ ...newNode("1"), prompt: "ship it" });
+		const app = new App(tree, undefined, "cursor", false);
+		app.setViewport({ x: 0, y: 0, width: 120, height: 40 });
+
+		const output = renderToString(React.createElement(Screen, { app }), { columns: 120 });
+
+		expect(output).toContain("agent: inherit (cursor)");
+		expect(output).toContain("model: CLI default");
+		expect(output).toContain("effort: unsupported");
+		expect(output).toContain("fast: unsupported");
+		expect(output).not.toContain("fallbacks:");
+	});
+
+	test("shows when effective Codex Fast mode is enabled", () => {
+		const tree = new Tree();
+		tree.nodes.push({ ...newNode("1"), prompt: "ship it" });
+		tree.agentConfigs.codex.fast = true;
+		const app = new App(tree, undefined, "codex", false);
+		app.setViewport({ x: 0, y: 0, width: 120, height: 40 });
+
+		const output = renderToString(React.createElement(Screen, { app }), { columns: 120 });
+
+		expect(output).toContain("agent: inherit (codex)");
+		expect(output).toContain("fast: on");
+	});
+});
+
+describe("screen layout", () => {
+	test("workspace and assistant are the only top-level sections", () => {
+		const screen = { x: 3, y: 2, width: 120, height: 30 };
+		const areas = screenLayout(screen, 2);
+
+		expect(areas.assistant.x + areas.assistant.width).toBe(screen.x + screen.width);
+		expect(areas.workspace.x + areas.workspace.width).toBe(areas.assistant.x);
+		expect(areas.graph.x).toBe(areas.workspace.x + 1);
+		expect(areas.side.x + areas.side.width).toBe(areas.assistant.x - 1);
+		expect(areas.assistant.width).toBeGreaterThan(areas.side.width - 5);
+		expect(areas.assistant.height).toBe(areas.workspace.height);
+	});
+
+	test("narrow layouts remain inside the viewport", () => {
+		const areas = screenLayout({ x: 0, y: 0, width: 12, height: 8 }, 0);
+		expect(areas.workspace.width + areas.assistant.width).toBe(12);
+		expect(areas.assistant.x + areas.assistant.width).toBe(12);
+	});
+});
 
 function merged(a: string, b: string): string {
 	return glyph(edgeBits(a) | edgeBits(b));
@@ -137,13 +234,13 @@ describe("Canvas", () => {
 		expect(rows[1]?.[0]?.char).toBe(" ");
 	});
 
-	test("drawBox draws a single-line border", () => {
+	test("drawBox draws a rounded single-line border", () => {
 		const canvas = new Canvas(6, 4);
 		drawBox(canvas, { x: 0, y: 0, width: 4, height: 3 }, { color: "gray" });
-		expect(canvas.get(0, 0)?.char).toBe("┌");
-		expect(canvas.get(3, 0)?.char).toBe("┐");
-		expect(canvas.get(0, 2)?.char).toBe("└");
-		expect(canvas.get(3, 2)?.char).toBe("┘");
+		expect(canvas.get(0, 0)?.char).toBe("╭");
+		expect(canvas.get(3, 0)?.char).toBe("╮");
+		expect(canvas.get(0, 2)?.char).toBe("╰");
+		expect(canvas.get(3, 2)?.char).toBe("╯");
 		expect(canvas.get(1, 0)?.char).toBe("─");
 		expect(canvas.get(0, 1)?.char).toBe("│");
 		expect(canvas.get(1, 1)?.char).toBe(" ");

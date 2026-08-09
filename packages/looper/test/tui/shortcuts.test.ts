@@ -113,6 +113,39 @@ describe("shortcuts", () => {
 			index: 0,
 		};
 		expect(footerText(app, MAX)).toContain("complete: Enter");
+
+		app.editor.picker = {
+			kind: { kind: "remove-blocker" },
+			query: "",
+			matches: [],
+			index: 0,
+		};
+		expect(footerText(app, MAX)).toContain("remove: Enter");
+	});
+
+	test("context menu advertises pointer and keyboard controls", () => {
+		const app = appWithOneNode();
+		app.contextMenu = {
+			anchor: [4, 3],
+			items: ["edit-prompt"],
+			index: 0,
+			scroll: 0,
+		};
+
+		const text = footerText(app, MAX);
+		expect(text).toContain("NODE ACTIONS");
+		expect(text).toContain("choose: Enter/click");
+	});
+
+	test("runner advertises selected-node start and current Fast mode", () => {
+		const app = appWithOneNode();
+		app.mode = "runner";
+
+		expect(footerText(app, MAX)).toContain("start node: R");
+		expect(footerText(app, MAX)).toContain("fast off: F");
+
+		app.tree.agentConfigs.codex.fast = true;
+		expect(footerText(app, MAX)).toContain("fast on: F");
 	});
 
 	test("chord diagnostics share footer labels", () => {

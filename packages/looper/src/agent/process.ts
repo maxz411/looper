@@ -15,14 +15,20 @@ export interface StreamResult {
 
 /**
  * Spawn `program args` in `cwd`, invoking `onLine` for each stdout line. stderr is
- * captured in full and returned. stdin is closed.
+ * captured in full and returned. stdin is closed. Aborting terminates the child
+ * and returns a non-successful result.
  */
 export async function streamCommand(
 	program: string,
 	args: string[],
 	cwd: string,
 	onLine: (line: string) => void,
+	signal?: AbortSignal,
 ): Promise<StreamResult> {
+	if (signal?.aborted) {
+		throw abortError(signal);
+	}
+
 	let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
 	try {
 		child = Bun.spawn({
@@ -35,33 +41,53 @@ export async function streamCommand(
 	} catch {
 		throw new Error(`failed to start \`${program}\` (is it installed and on PATH?)`);
 	}
-
-	// Drain stderr concurrently so a chatty child can't deadlock on a full pipe.
-	const stderrTask = new Response(child.stderr).text().catch(() => "");
-
-	const decoder = new TextDecoder();
-	let buffer = "";
-	const emit = (line: string) => {
-		onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
-	};
-	for await (const chunk of child.stdout) {
-		buffer += decoder.decode(chunk, { stream: true });
-		let newline = buffer.indexOf("\n");
-		while (newline >= 0) {
-			emit(buffer.slice(0, newline));
-			buffer = buffer.slice(newline + 1);
-			newline = buffer.indexOf("\n");
+	let aborted = false;
+	const abort = () => {
+		aborted = true;
+		try {
+			child.kill();
+		} catch {
+			// The process may have exited between the signal firing and kill().
 		}
-	}
-	buffer += decoder.decode();
-	if (buffer.length > 0) {
-		emit(buffer);
-	}
+	};
+	signal?.addEventListener("abort", abort, { once: true });
+	// Close the race between the initial check and listener registration.
+	if (signal?.aborted) abort();
 
-	const exitCode = await child.exited;
-	const stderr = await stderrTask;
+	try {
+		// Drain stderr concurrently so a chatty child can't deadlock on a full pipe.
+		const stderrTask = new Response(child.stderr).text().catch(() => "");
 
-	return { exitOk: exitCode === 0, stderr };
+		const decoder = new TextDecoder();
+		let buffer = "";
+		const emit = (line: string) => {
+			onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
+		};
+		for await (const chunk of child.stdout) {
+			buffer += decoder.decode(chunk, { stream: true });
+			let newline = buffer.indexOf("\n");
+			while (newline >= 0) {
+				emit(buffer.slice(0, newline));
+				buffer = buffer.slice(newline + 1);
+				newline = buffer.indexOf("\n");
+			}
+		}
+		buffer += decoder.decode();
+		if (buffer.length > 0) {
+			emit(buffer);
+		}
+
+		const exitCode = await child.exited;
+		const stderr = await stderrTask;
+
+		return { exitOk: !aborted && exitCode === 0, stderr };
+	} finally {
+		signal?.removeEventListener("abort", abort);
+	}
+}
+
+function abortError(signal: AbortSignal): Error {
+	return signal.reason instanceof Error ? signal.reason : new Error("command aborted");
 }
 
 let tempCounter = 0;
@@ -145,4 +171,23 @@ export function tail(text: string, n: number): string {
 	const lines = text.split(/\r?\n/).filter((l) => l.trim() !== "");
 	const start = Math.max(lines.length - n, 0);
 	return lines.slice(start).join("\n");
+}
+
+/** Prefer human-readable messages embedded in a CLI's JSON error lines. */
+export function cliErrorText(text: string, fallback: string): string {
+	const messages: string[] = [];
+	for (const line of text.split(/\r?\n/)) {
+		let value: JsonValue;
+		try {
+			value = JSON.parse(extractJson(line)) as JsonValue;
+		} catch {
+			continue;
+		}
+		const message =
+			asString(jsonGet(value, "message")) ??
+			asString(jsonGet(jsonGet(value, "error"), "message"));
+		if (message !== undefined && !messages.includes(message)) messages.push(message);
+	}
+	if (messages.length > 0) return messages.join("\n");
+	return tail(text, 10) || fallback;
 }

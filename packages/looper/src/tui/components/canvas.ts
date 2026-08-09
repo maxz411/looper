@@ -106,7 +106,7 @@ export class Canvas {
 	}
 }
 
-/** Draw a single-line border box. */
+/** Draw a rounded single-line border box. */
 export function drawBox(canvas: Canvas, rect: Rect, style: CellStyle): void {
 	if (rect.width < 1 || rect.height < 1) return;
 	const right = rectRight(rect) - 1;
@@ -119,10 +119,10 @@ export function drawBox(canvas: Canvas, rect: Rect, style: CellStyle): void {
 		canvas.set(rect.x, y, "│", style);
 		canvas.set(right, y, "│", style);
 	}
-	canvas.set(rect.x, rect.y, "┌", style);
-	canvas.set(right, rect.y, "┐", style);
-	canvas.set(rect.x, bottom, "└", style);
-	canvas.set(right, bottom, "┘", style);
+	canvas.set(rect.x, rect.y, "╭", style);
+	canvas.set(right, rect.y, "╮", style);
+	canvas.set(rect.x, bottom, "╰", style);
+	canvas.set(right, bottom, "╯", style);
 }
 
 // --- connectors --------------------------------------------------------------
@@ -218,6 +218,10 @@ const GLYPHS: Array<[string, number]> = [
 	["┐", LEFT | DOWN],
 	["└", UP | RIGHT],
 	["┘", LEFT | UP],
+	["╭", RIGHT | DOWN],
+	["╮", LEFT | DOWN],
+	["╰", UP | RIGHT],
+	["╯", LEFT | UP],
 	["┬", LEFT | RIGHT | DOWN],
 	["┴", LEFT | RIGHT | UP],
 	["├", UP | DOWN | RIGHT],

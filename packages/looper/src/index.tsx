@@ -9,7 +9,8 @@ import { applyCliAgentConfig, CliError, parseCli, USAGE, type Cli } from "./cli.
 import { planTree } from "./planner.ts";
 import { runHeadlessPlanned, RunState, statePathFor } from "./run.ts";
 import { Tree, type AgentKind } from "./tree.ts";
-import { runTui } from "./tui/index.tsx";
+import { workspaceLoopDashboardAdapter } from "./tui/dashboard/adapter.ts";
+import { runDashboard, runTui } from "./tui/index.tsx";
 import { WorkflowSpec } from "./workflow.ts";
 
 const VERSION = "0.1.0";
@@ -38,7 +39,11 @@ async function main(): Promise<void> {
 	const cwd = resolveCwd(cli.cwd);
 	const agentOverride = cli.agent;
 	const headless = cli.headless;
-	const command = cli.command ?? { kind: "edit" as const, path: undefined };
+	const command = cli.command;
+	if (command === undefined) {
+		await runDashboard(workspaceLoopDashboardAdapter(cwd));
+		return;
+	}
 
 	switch (command.kind) {
 		case "edit": {

@@ -18,6 +18,7 @@ export interface CompactRequest {
 	cwd: string;
 	text: string;
 	maxChars: number;
+	signal?: AbortSignal;
 }
 
 /**
@@ -31,7 +32,7 @@ export async function compact(agent: Agent, req: CompactRequest): Promise<string
 	}
 
 	const prompt = compactionPrompt(req.text, req.maxChars);
-	const reply = (await agent.respond({ cwd: req.cwd, prompt })).trim();
+	const reply = (await agent.respond({ cwd: req.cwd, prompt, signal: req.signal })).trim();
 
 	const chosen = reply === "" ? req.text : reply;
 	return truncateChars(chosen, req.maxChars);

@@ -54,7 +54,7 @@ export class ClaudeAgent implements Agent {
 			args.push("--resume");
 			args.push(req.conversation.sessionId);
 		}
-		return runEngage("claude", args, req.cwd, sink);
+		return runEngage("claude", args, req.cwd, sink, req.signal);
 	}
 
 	async plan(_req: PlanRequest): Promise<JsonValue> {

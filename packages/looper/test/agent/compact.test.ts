@@ -15,6 +15,7 @@ import type {
 /** An agent whose `respond` returns a canned reply; `engage` must never run. */
 class FixedAgent implements Agent {
 	readonly name = "fixed";
+	lastRequest: ResponseRequest | undefined;
 
 	constructor(private readonly reply: string) {}
 
@@ -34,7 +35,8 @@ class FixedAgent implements Agent {
 		throw new Error("unsupported");
 	}
 
-	async respond(_req: ResponseRequest): Promise<string> {
+	async respond(req: ResponseRequest): Promise<string> {
+		this.lastRequest = req;
 		return this.reply;
 	}
 }
@@ -56,6 +58,16 @@ describe("compact", () => {
 		const out = await compact(agent, request("y".repeat(200), 10));
 		expect([...out].length).toBe(10);
 		expect(out.endsWith("…")).toBe(true);
+	});
+
+	test("forwards cancellation to the response request", async () => {
+		const controller = new AbortController();
+		const agent = new FixedAgent("short");
+		await compact(agent, {
+			...request("y".repeat(200), 10),
+			signal: controller.signal,
+		});
+		expect(agent.lastRequest?.signal).toBe(controller.signal);
 	});
 
 	test("truncateChars is char safe and bounded", () => {

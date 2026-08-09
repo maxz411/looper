@@ -23,10 +23,13 @@ import {
 	maxDiffXScroll,
 	onEvent,
 	onKey,
+	onMouseWheel,
 	ok,
 	err,
 	resolveRowFace,
+	reviewScreenLayout,
 	reviewState,
+	selectedIndex,
 	scrollDiffX,
 	visibleDiffRows,
 } from "../../src/tui/review/index.ts";
@@ -391,6 +394,24 @@ describe("tui review", () => {
 		onKey(app, key("pagedown"));
 
 		expect(reviewState(app).diffScroll).toBe(diffPageLen(app));
+	});
+
+	test("wheel input scrolls the diff and file list under the pointer", () => {
+		const app = appInReview();
+		app.setViewport({ x: 0, y: 0, width: 120, height: 40 });
+		const files = Array.from({ length: 8 }, (_, index) => reviewFile(`src/${index}.ts`));
+		setReviewFiles(app, files);
+		const selected = files[0] as ReviewFile;
+		reviewState(app).selected = reviewFileId(selected);
+		for (const file of files) {
+			reviewState(app).diffs.set(file.path, { kind: "ready", value: textDiff(file, 100) });
+		}
+		const layout = reviewScreenLayout(app.viewport());
+
+		onMouseWheel(app, 1, layout.main.x + 1, layout.main.y + 1, false);
+		expect(reviewState(app).diffScroll).toBe(3);
+		onMouseWheel(app, 1, layout.right.x + 1, layout.right.y + 1, false);
+		expect(selectedIndex(app)).toBe(3);
 	});
 
 	test("horizontal diff scroll clamps to longest visible line", () => {

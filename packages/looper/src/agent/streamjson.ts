@@ -9,12 +9,18 @@ import {
 	asArray,
 	asBoolean,
 	asString,
+	cliErrorText,
 	extractJson,
 	jsonGet,
 	streamCommand,
-	tail,
 	tokenUsageFrom,
 } from "./process.ts";
+import {
+	captureAgentInputCandidate,
+	fallbackFromFinalMessage,
+	parseNativeQuestionTool,
+} from "../multi-loop/normalize.ts";
+import type { AgentQuestionCandidate } from "../multi-loop/contracts.ts";
 import type {
 	AgentOutcome,
 	EventSink,
@@ -34,24 +40,51 @@ export async function runEngage(
 	args: string[],
 	cwd: string,
 	sink: EventSink,
+	signal?: AbortSignal,
 ): Promise<AgentOutcome> {
 	const acc = newAcc();
-	const result = await streamCommand(program, args, cwd, (line) => handleLine(line, sink, acc));
-
-	let failed = acc.failed;
-	if (!result.exitOk) {
-		failed = true;
-		sink({ kind: "error", text: tail(result.stderr, 10) });
-	}
+	const result = await streamCommand(
+		program,
+		args,
+		cwd,
+		(line) => handleLine(line, sink, acc),
+		signal,
+	);
 
 	const finalMessage = acc.finalMessage ?? acc.lastAssistant;
-
-	return {
+	const fallback = fallbackFromFinalMessage(finalMessage);
+	const incompleteInputRequest =
+		acc.inputRequired && acc.inputRequest === undefined && fallback === undefined;
+	const captured = captureAgentInputCandidate({
 		sessionId: acc.session,
 		finalMessage,
 		usage: acc.usage,
-		failed,
-	};
+		failed: acc.failed || incompleteInputRequest,
+		...(acc.inputRequest === undefined ? {} : { inputRequest: acc.inputRequest }),
+	});
+	let failed = captured.failed;
+	if (acc.pendingFallbackText !== undefined) {
+		const text = fallback?.precedingText ?? acc.pendingFallbackText;
+		if (text.trim() !== "") sink({ kind: "assistant", text });
+		acc.pendingFallbackText = undefined;
+	}
+	if (incompleteInputRequest && !signal?.aborted) {
+		sink({
+			kind: "error",
+			text: "agent requested input without a complete supported question",
+		});
+	}
+	if (!result.exitOk && captured.inputRequest === undefined && !incompleteInputRequest) {
+		failed = true;
+		if (!signal?.aborted) {
+			sink({
+				kind: "error",
+				text: cliErrorText(result.stderr, `${program} exited with a non-zero status`),
+			});
+		}
+	}
+
+	return { ...captured, failed };
 }
 
 /** Accumulated state while parsing one stream. */
@@ -61,6 +94,9 @@ export interface Acc {
 	lastAssistant: string;
 	finalMessage: string | undefined;
 	failed: boolean;
+	inputRequest: AgentQuestionCandidate | undefined;
+	inputRequired: boolean;
+	pendingFallbackText: string | undefined;
 }
 
 export const newAcc = (): Acc => ({
@@ -69,6 +105,9 @@ export const newAcc = (): Acc => ({
 	lastAssistant: "",
 	finalMessage: undefined,
 	failed: false,
+	inputRequest: undefined,
+	inputRequired: false,
+	pendingFallbackText: undefined,
 });
 
 export function handleLine(line: string, sink: EventSink, acc: Acc): void {
@@ -102,9 +141,15 @@ export function handleLine(line: string, sink: EventSink, acc: Acc): void {
 				acc.usage = usage;
 			}
 			const subtype = asString(jsonGet(value, "subtype"));
+			const waitingSubtype =
+				subtype === "input_required" ||
+				subtype === "waiting_for_input" ||
+				subtype === "user_input_required";
+			acc.inputRequired ||= waitingSubtype;
 			const errored =
-				(asBoolean(jsonGet(value, "is_error")) ?? false) ||
-				(subtype !== undefined ? subtype !== "success" : false);
+				!waitingSubtype &&
+				((asBoolean(jsonGet(value, "is_error")) ?? false) ||
+					(subtype !== undefined ? subtype !== "success" : false));
 			if (errored) {
 				acc.failed = true;
 				const msg = subtype ?? "agent reported an error";
@@ -114,7 +159,10 @@ export function handleLine(line: string, sink: EventSink, acc: Acc): void {
 		}
 		case "error": {
 			acc.failed = true;
-			const msg = asString(jsonGet(value, "message")) ?? "agent reported an error";
+			const msg =
+				asString(jsonGet(value, "message")) ??
+				asString(jsonGet(jsonGet(value, "error"), "message")) ??
+				"agent reported an error";
 			sink({ kind: "error", text: msg });
 			break;
 		}
@@ -143,12 +191,25 @@ function emitMessageParts(value: JsonValue, sink: EventSink, acc: Acc): void {
 			case "text": {
 				const text = asString(jsonGet(part, "text"));
 				if (text !== undefined) {
+					if (acc.pendingFallbackText !== undefined) {
+						sink({ kind: "assistant", text: acc.pendingFallbackText });
+						acc.pendingFallbackText = undefined;
+					}
 					acc.lastAssistant = text;
-					sink({ kind: "assistant", text });
+					if (fallbackFromFinalMessage(text) === undefined) {
+						sink({ kind: "assistant", text });
+					} else {
+						acc.pendingFallbackText = text;
+					}
 				}
 				break;
 			}
 			case "tool_use": {
+				const request = parseNativeQuestionTool(part);
+				if (request !== undefined) {
+					acc.inputRequest ??= request;
+					break;
+				}
 				const name = asString(jsonGet(part, "name")) ?? "tool";
 				sink({ kind: "activity", text: `Using ${name}` });
 				break;

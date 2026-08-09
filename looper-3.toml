@@ -1,0 +1,29 @@
+title = "Maintainability simplification"
+cwd = "/Users/max/code/looper"
+sandbox = "workspace-write"
+context_window = 200000
+inject_budget = 8000
+max_goto_iterations = 10
+agent = "codex"
+worktrees = true
+
+[[nodes]]
+id = "audit"
+title = "Audit maintainability"
+prompt = "Inspect the entire repository, including application code, tests, configuration, and documentation. Identify concrete, high-value simplifications that reduce duplication, clarify abstractions, remove dead or obsolete code, and make future changes safer. Trace relevant call sites and tests before recommending changes. Produce a prioritized implementation plan with file-level evidence; do not modify code in this node."
+engagement = "share"
+
+[[nodes]]
+id = "simplify"
+blockers = [ "audit" ]
+title = "Implement simplifications"
+prompt = "Using the audit findings, implement the highest-value maintainability simplifications across the repository. Keep behavior and public interfaces stable unless a clearly safe improvement is warranted. Prefer small cohesive refactors; remove dead code only after verifying it is unused; update tests and documentation where needed. Run the relevant formatting, type-checking, linting, and test commands, and fix regressions caused by your changes. Summarize the changes and any intentionally deferred items."
+engagement = "share"
+
+[[nodes]]
+id = "verify"
+blockers = [ "simplify" ]
+title = "Review and verify"
+prompt = "Independently review the implemented simplifications for correctness, unnecessary complexity, compatibility, and maintainability. Inspect the diff and affected call paths, run the most complete practical validation suite, and fix any issues you find. Ensure the final result is focused, behavior-preserving, tested, and documented where appropriate."
+engagement = "share"
+

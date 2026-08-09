@@ -33,6 +33,7 @@ const NORMAL_EDITOR_HINTS: readonly ShortcutHint[] = [
 	chord("delete", "d*"),
 	chord("run", "r*"),
 	direct("review", "."),
+	direct("chat", "A"),
 	direct("move", "arrows/hjkl"),
 	direct("grab", "m"),
 	direct("edit", "i/Enter"),
@@ -44,18 +45,21 @@ const NORMAL_EDITOR_HINTS: readonly ShortcutHint[] = [
 	direct("unblock", "B"),
 	direct("engage", "e"),
 	direct("agent", "g"),
+	direct("fast", "F"),
 	direct("select", "c"),
 	direct("quit", "q"),
 ];
 
 const LIVE_EDITOR_HINTS: readonly ShortcutHint[] = [
 	chord("add", "a*"),
+	direct("chat", "A"),
 	direct("move", "arrows/hjkl"),
 	direct("edit pending", "i/Enter"),
 	direct("field", "Tab"),
 	direct("runner", "e"),
 	direct("save", "s"),
 	direct("titles", "t"),
+	direct("fast", "F"),
 	direct("select", "c"),
 	direct("quit", "q"),
 ];
@@ -111,6 +115,13 @@ const PICKER_BLOCKER_HINTS: readonly ShortcutHint[] = [
 	direct("cancel", "Esc"),
 ];
 
+const PICKER_REMOVE_BLOCKER_HINTS: readonly ShortcutHint[] = [
+	direct("filter", "type"),
+	direct("move", "Up/Down"),
+	direct("remove", "Enter"),
+	direct("cancel", "Esc"),
+];
+
 const PICKER_VARIABLE_HINTS: readonly ShortcutHint[] = [
 	direct("filter", "type"),
 	direct("move", "Up/Down"),
@@ -143,6 +154,12 @@ const QUIT_CONFIRM_HINTS: readonly ShortcutHint[] = [
 
 const STEER_HINTS: readonly ShortcutHint[] = [direct("send", "Enter"), direct("cancel", "Esc")];
 
+const CONTEXT_MENU_HINTS: readonly ShortcutHint[] = [
+	direct("move", "Up/Down"),
+	direct("choose", "Enter/click"),
+	direct("close", "Esc"),
+];
+
 export function footerText(app: App, maxWidth: number): string {
 	return formatFooter(footerBar(app), maxWidth);
 }
@@ -170,6 +187,9 @@ export function footerBar(app: App): ShortcutFooter {
 	if (app.steer !== undefined) {
 		return { title: "STEER", hints: [...STEER_HINTS] };
 	}
+	if (app.contextMenu !== undefined) {
+		return { title: "NODE ACTIONS", hints: [...CONTEXT_MENU_HINTS] };
+	}
 
 	switch (app.mode) {
 		case "editor":
@@ -184,7 +204,12 @@ export function footerBar(app: App): ShortcutFooter {
 function editorFooter(app: App): ShortcutFooter {
 	const picker = app.editor.picker;
 	if (picker !== undefined) {
-		const hints = picker.kind.kind === "blocker" ? PICKER_BLOCKER_HINTS : PICKER_VARIABLE_HINTS;
+		const hints =
+			picker.kind.kind === "blocker"
+				? PICKER_BLOCKER_HINTS
+				: picker.kind.kind === "remove-blocker"
+					? PICKER_REMOVE_BLOCKER_HINTS
+					: PICKER_VARIABLE_HINTS;
 		return { title: undefined, hints: [...hints] };
 	}
 	if (app.editor.grabbed !== undefined) {
@@ -212,8 +237,10 @@ function runnerFooter(app: App): ShortcutFooter {
 	return {
 		title: undefined,
 		hints: [
+			direct("chat", "A"),
 			direct("steer", "s"),
-			direct("retry", "R"),
+			direct("start node", "R"),
+			direct(`fast ${app.tree.agentConfigs.codex.fast ? "on" : "off"}`, "F"),
 			direct("interrupt", "x"),
 			follow,
 			direct("move", "arrows/hjkl"),
@@ -254,6 +281,8 @@ function insertTitle(app: App): string {
 		}
 		case "title":
 			return "INSERT title";
+		case "review-instructions":
+			return "INSERT review instructions";
 		case "variable-name":
 			return "INSERT variable name";
 		case "variable-prompt":

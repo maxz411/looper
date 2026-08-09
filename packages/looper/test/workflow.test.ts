@@ -26,4 +26,26 @@ describe("workflow", () => {
 		expect(tree.nodes[1]?.review).toBeDefined();
 		expect(tree.nodes[tree.nodes.length - 1]?.review).toBeUndefined();
 	});
+
+	test("uses the same agent and sandbox wire values as trees", () => {
+		const spec = WorkflowSpec.fromToml(`
+agent = "claude"
+sandbox = "read-only"
+tasks = ["one"]
+`);
+		expect(spec.agent).toBe("claude");
+		expect(spec.sandbox).toBe("read-only");
+		expect(() => WorkflowSpec.fromToml('agent = "other"\ntasks = ["one"]')).toThrow(
+			"invalid workflow TOML: `agent` must be one of `codex`, `cursor`, `claude`",
+		);
+	});
+
+	test("rejects malformed shared wire values with workflow context", () => {
+		expect(() => WorkflowSpec.fromToml('context_window = "large"\ntasks = ["one"]')).toThrow(
+			"invalid workflow TOML: `context_window` must be a number",
+		);
+		expect(() => WorkflowSpec.fromToml("tasks = [1]")).toThrow(
+			"invalid workflow TOML: `tasks` must be an array of strings",
+		);
+	});
 });

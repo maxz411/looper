@@ -1,0 +1,10 @@
+cwd = "/Users/max/code/looper"
+sandbox = "workspace-write"
+context_window = 200000
+inject_budget = 8000
+max_goto_iterations = 10
+agent = "codex"
+worktrees = true
+
+[[nodes]]
+id = "1"

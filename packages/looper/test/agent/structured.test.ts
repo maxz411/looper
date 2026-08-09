@@ -20,6 +20,7 @@ class MockAgent implements Agent {
 	private readonly responseQueue: Queued<string>[];
 	private readonly planQueue: Queued<JsonValue>[];
 	readonly promptLog: string[] = [];
+	readonly signalLog: Array<AbortSignal | undefined> = [];
 
 	private constructor(
 		plansSupported: boolean,
@@ -53,6 +54,7 @@ class MockAgent implements Agent {
 
 	async plan(req: PlanRequest): Promise<JsonValue> {
 		this.promptLog.push(req.prompt);
+		this.signalLog.push(req.signal);
 		const next = this.planQueue.shift() ?? { ok: false, error: "no planned response" };
 		if (!next.ok) throw new Error(next.error);
 		return next.value;
@@ -60,6 +62,7 @@ class MockAgent implements Agent {
 
 	async respond(req: ResponseRequest): Promise<string> {
 		this.promptLog.push(req.prompt);
+		this.signalLog.push(req.signal);
 		const next = this.responseQueue.shift() ?? { ok: false, error: "no text response" };
 		if (!next.ok) throw new Error(next.error);
 		return next.value;
@@ -124,6 +127,18 @@ describe("structured", () => {
 		const value = await runStructured(agent, request(1), valueValidator);
 
 		expect(value).toBe(11);
+	});
+
+	test("forwards cancellation to structured attempts", async () => {
+		const controller = new AbortController();
+		const agent = MockAgent.responses([{ ok: true, value: '{"value": 12}' }]);
+		const req = request(1);
+		req.signal = controller.signal;
+
+		const value = await runStructured(agent, req, valueValidator);
+
+		expect(value).toBe(12);
+		expect(agent.signalLog).toEqual([controller.signal]);
 	});
 
 	test("exhausted error includes last error and raw excerpt", async () => {

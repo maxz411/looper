@@ -5,7 +5,7 @@
 // the run still sees the user's current worktree. Restoring is intentionally
 // destructive, but only called after the user confirms in the TUI modal.
 
-import { detail, run, type GitOut } from "./git.ts";
+import { inspectRepository, run, type GitOut } from "./git.ts";
 
 export interface Checkpoint {
 	repo: string;
@@ -30,27 +30,12 @@ export type CheckpointInit =
  * Returns an explicit unavailable reason outside git or before the first commit.
  */
 export async function create(cwd: string): Promise<CheckpointInit> {
-	const inside = await run(cwd, ["rev-parse", "--is-inside-work-tree"]);
-	if (!inside.ok || inside.stdout.trim() !== "true") {
-		return { kind: "unavailable", reason: "checkpoint off: not inside a git worktree" };
+	const inspection = await inspectRepository(cwd);
+	if (inspection.kind === "unavailable") {
+		return { kind: "unavailable", reason: `checkpoint off: ${inspection.reason}` };
 	}
+	const { repo, head, dirty } = inspection.info;
 
-	const toplevel = await run(cwd, ["rev-parse", "--show-toplevel"]);
-	if (!toplevel.ok) {
-		return {
-			kind: "unavailable",
-			reason: `checkpoint off: could not determine git top-level: ${detail(toplevel)}`,
-		};
-	}
-	const repo = toplevel.stdout.trim();
-
-	const headOut = await run(repo, ["rev-parse", "HEAD"]);
-	if (!headOut.ok) {
-		return { kind: "unavailable", reason: "checkpoint off: git repo has no commits yet" };
-	}
-	const head = headOut.stdout.trim();
-
-	const dirty = (await run(repo, ["status", "--porcelain"])).stdout.trim() !== "";
 	const stash = dirty ? await stashCheckpoint(repo) : undefined;
 
 	return { kind: "created", checkpoint: { repo, head, stash } };
